@@ -1,3 +1,4 @@
+pub mod brushpreview;
 pub mod choice;
 pub mod colorpicker;
 pub mod emoji;
@@ -5,7 +6,9 @@ pub mod fontpicker;
 pub mod i18n;
 pub mod iconpicker;
 pub mod icons;
+pub mod paperpicker;
 pub mod penpicker;
+pub mod pipette;
 pub mod strokewidthpicker;
 pub mod unitentry;
 

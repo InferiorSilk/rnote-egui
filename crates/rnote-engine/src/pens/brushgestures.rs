@@ -1,7 +1,6 @@
 //! Gestures of the brush: holding still to snap to a shape, and scribbling to erase.
 
 // Imports
-use super::pensconfig::brushconfig::BrushStyle;
 use crate::WidgetFlags;
 use crate::engine::EngineViewMut;
 use crate::store::StrokeKey;
@@ -308,10 +307,7 @@ pub(super) fn erase_if_scribbled(
     let config = &engine_view.config.pens_config.brush_config;
     let total_zoom = engine_view.camera.total_zoom();
     // Going back and forth is how highlighters are used
-    if !config.scribble_to_erase
-        || config.style == BrushStyle::Marker
-        || !track.is_large_enough(total_zoom)
-    {
+    if !config.scribbles_to_erase() || !track.is_large_enough(total_zoom) {
         return widget_flags;
     }
     let Some(scribble) = Scribble::detect(&track.positions().collect::<Vec<_>>()) else {
@@ -323,7 +319,7 @@ pub(super) fn erase_if_scribbled(
         .store
         .stroke_keys_as_rendered_intersecting_bounds(bounds)
         .into_iter()
-        .filter(|&other| other != key)
+        .filter(|&other| other != key && engine_view.store.can_edit(other))
         .filter_map(|other| {
             let stroke = engine_view.store.get_stroke_ref(other)?;
             if !stroke.is_erasable()
@@ -385,9 +381,11 @@ fn polylines(path: kurbo::BezPath, tolerance: f64) -> Vec<Vec<Vector2>> {
 #[cfg(test)]
 mod tests {
     use crate::Engine;
+    use crate::pens::pensconfig::brushconfig::BrushStyle;
     use crate::strokes::Stroke;
     use crate::strokes::VectorImage;
     use crate::typeset::Formula;
+    use num_traits::FromPrimitive;
     use p2d::math::Vector2;
     use rnote_compose::Style;
     use rnote_compose::penevent::PenEvent;
@@ -476,19 +474,29 @@ mod tests {
                 .commands
                 .iter()
                 .filter_map(|cmd| {
-                    let Command::Texture { texture, .. } = cmd else {
+                    let Command::Texture { texture, rect, .. } = cmd else {
                         return None;
                     };
-                    texture
+                    let alpha = texture
                         .pixels
                         .chunks_exact(4)
                         .filter(|p| p[0] > 80 && p[1] > 80 && p[2] == 0)
                         .map(|p| p[3])
-                        .max()
+                        .max()?;
+                    Some((*rect, alpha))
                 })
                 .collect();
-            assert_eq!(yellow.len(), 1, "merge {merge}, texture alphas {yellow:?}");
-            assert!((101..=103).contains(&yellow[0]));
+            assert!(!yellow.is_empty(), "merge {merge}");
+            for (i, (rect, alpha)) in yellow.iter().enumerate() {
+                assert!((101..=103).contains(alpha), "merge {merge}: {yellow:?}");
+                // Ink on top of ink would be darker.
+                assert!(
+                    yellow[..i]
+                        .iter()
+                        .all(|(other, _)| rect.intersect(*other).area() == 0.),
+                    "merge {merge}: {yellow:?}"
+                );
+            }
         }
     }
 
@@ -594,6 +602,17 @@ mod tests {
 
         let _ = engine.undo(Instant::now());
         assert_eq!(strokes(&engine).len(), 3);
+    }
+
+    #[test]
+    fn brushes_erase_by_scribbling_unless_they_are_rubbed() {
+        for brush in (0..).map_while(BrushStyle::from_u32) {
+            let mut engine = engine();
+            engine.config.write().pens_config.brush_config.select(brush);
+            draw(&mut engine, &line((200.0, 100.0), (200.0, 300.0)));
+            draw(&mut engine, &zigzag_around(200.0));
+            assert_eq!(strokes(&engine).is_empty(), !brush.is_rubbed(), "{brush:?}");
+        }
     }
 
     #[test]

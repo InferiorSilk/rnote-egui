@@ -1,10 +1,17 @@
 // Modules
+mod area;
+mod medium;
+mod pattern;
 mod textureddotsdistribution;
 mod texturedoptions;
+mod watercolor;
 
 // Re-exports
+pub use area::{paint_area, paint_area_with_scale};
+pub use medium::{Medium, MediumPainter, PaintedImage, export_scale};
 pub use textureddotsdistribution::TexturedDotsDistribution;
 pub use texturedoptions::TexturedOptions;
+pub use watercolor::{Wash, WashTile, WetBrush};
 
 // Imports
 use super::Composer;
@@ -22,7 +29,7 @@ macro_rules! pencil_outline {
     ($($ty:ty),*) => {$(
         impl Composer<TexturedOptions> for $ty {
             fn composed_bounds(&self, options:&TexturedOptions) -> Aabb {
-                self.bounds().loosened(options.stroke_width)
+                self.bounds().loosened(options.bounds_margin())
             }
             fn draw_composed(&self, cx:&mut impl piet::RenderContext, options:&TexturedOptions) {
                 let mut options = options.clone();
@@ -48,10 +55,16 @@ pencil_outline!(
 
 impl Composer<TexturedOptions> for PenPath {
     fn composed_bounds(&self, options: &TexturedOptions) -> Aabb {
-        self.bounds().loosened(options.stroke_width)
+        self.bounds().loosened(options.bounds_margin())
     }
 
     fn draw_composed(&self, cx: &mut impl piet::RenderContext, options: &TexturedOptions) {
+        if options.medium == Medium::Watercolor {
+            return watercolor::draw(self, cx, options);
+        }
+        if options.medium != Medium::Dots {
+            return medium::draw(self, cx, options);
+        }
         let Some(color) = options.stroke_color else {
             return;
         };
@@ -125,22 +138,24 @@ fn compose_textured_line_path(line: &Line, options: &TexturedOptions) -> kurbo::
     let area = 4.0 * line_rect.cuboid.half_extents[0] * line_rect.cuboid.half_extents[1];
 
     // Fine, elongated flecks stay visible at writing sizes.
-    let dots_radii = TexturedOptions::DOTS_RADII_DEFAULT
-        * (1.0 + options.stroke_width.sqrt() * TexturedOptions::STROKE_WIDTH_RADII_WEIGHT);
+    let dots_radii = options.dots_radii();
+    let variation = TexturedOptions::DOTS_RADII_VARIATION;
 
     // Ranges for randomization
     let range_x = -line_rect.cuboid.half_extents[0]..line_rect.cuboid.half_extents[0];
     let range_y = -line_rect.cuboid.half_extents[1]..line_rect.cuboid.half_extents[1];
     let range_dots_rot = -std::f64::consts::FRAC_PI_8..std::f64::consts::FRAC_PI_8;
-    let range_dots_rx = dots_radii[0] * 0.8..dots_radii[0] * 1.25;
-    let range_dots_ry = dots_radii[1] * 0.8..dots_radii[1] * 1.25;
+    let range_dots_rx = dots_radii[0] * variation.start..dots_radii[0] * variation.end;
+    let range_dots_ry = dots_radii[1] * variation.start..dots_radii[1] * variation.end;
 
     let distr_x = Uniform::try_from(range_x).unwrap();
     let distr_dots_rot = Uniform::try_from(range_dots_rot).unwrap();
     let distr_dots_rx = Uniform::try_from(range_dots_rx).unwrap();
     let distr_dots_ry = Uniform::try_from(range_dots_ry).unwrap();
 
-    let n_dots = (area * 0.17 * options.density).round().min(50000.) as usize;
+    let n_dots = (area * 0.17 * options.density / options.clamped_grain().powi(2))
+        .round()
+        .min(50000.) as usize;
 
     let mut bez_path = kurbo::BezPath::new();
 

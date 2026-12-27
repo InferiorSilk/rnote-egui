@@ -7,13 +7,17 @@ use crate::engine_actions;
 use crate::enrollment::{Enrollment, Handwriting};
 use crate::input::StylusInput;
 use crate::io::{self, Effect, Io, Request};
+use crate::models::ModelId;
 use crate::panels::actions::Action;
+use crate::panels::artistmode::ArtistMode;
+use crate::panels::documentpresets;
+use crate::panels::layers::{self, LayersPanel};
 use crate::panels::menus::{self, MainHeader, Side};
 use crate::panels::model::{
     self, DocumentConfig, EngineConfig, PenStyle, from_color32, to_color32,
 };
 use crate::panels::overlays::{Progress, TEXT_TOAST_TIMEOUT_DEFAULT, Toasts};
-use crate::panels::penssidebar::{PensSidebar, selection_bar};
+use crate::panels::penssidebar::{self, PensSidebar, selection_bar};
 use crate::panels::settings::{
     AppSettings as GeneralSettings, RecognizerSettings, SettingsPanel, SettingsTarget,
 };
@@ -25,6 +29,7 @@ use crate::recognition::{Recognition, Sample, Source};
 use crate::theme;
 use crate::widgets::colorpicker::ColorPicker;
 use crate::widgets::i18n::tr;
+use crate::widgets::pipette::{Picked, Pipette};
 use crate::widgets::{icons, penpicker};
 use anyhow::Context as _;
 use eframe::egui::{self, Align2, Color32, Rect, vec2};
@@ -65,8 +70,13 @@ struct Settings {
     canvas_menu: menus::CanvasMenuState,
     general: GeneralSettings,
     document_config_preset: DocumentConfig,
+    document_presets: Vec<documentpresets::DocumentPreset>,
     formula: RecognizerSettings,
     text: RecognizerSettings,
+    artist_mode: ArtistMode,
+    /// Whether the presets were saved by a version that has the one with paper.
+    #[serde(default)]
+    has_paper_preset: bool,
 }
 
 impl Default for Settings {
@@ -78,8 +88,11 @@ impl Default for Settings {
             canvas_menu: menus::CanvasMenuState::default(),
             general: GeneralSettings::default(),
             document_config_preset: DocumentConfig::default(),
+            document_presets: documentpresets::defaults(),
             formula: RecognizerSettings::default(),
             text: RecognizerSettings::default(),
+            artist_mode: ArtistMode::default(),
+            has_paper_preset: true,
         }
     }
 }
@@ -152,9 +165,11 @@ pub struct RnoteApp {
     settings: Settings,
     workspaces: Workspaces,
     pens_sidebar: PensSidebar,
+    layers_panel: LayersPanel,
     recognition: Recognition,
     enrollment: Enrollment,
     color_picker: ColorPicker,
+    pipette: Option<Pipette>,
     /// The colors shown in the color picker, kept while a pen without colors is active.
     colors: (Color32, Color32),
     settings_panel: SettingsPanel,
@@ -190,11 +205,19 @@ impl RnoteApp {
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
         icons::install(&cc.egui_ctx);
-        let settings: Settings = load(cc.storage, SETTINGS_KEY).unwrap_or_default();
+        let mut settings: Settings = load(cc.storage, SETTINGS_KEY).unwrap_or_default();
+        if !std::mem::replace(&mut settings.has_paper_preset, true) {
+            settings
+                .document_presets
+                .push(documentpresets::illustration());
+        }
         theme::install(&cc.egui_ctx, settings.app_menu.color_scheme);
         let engine_config = EngineConfigShared::from(
             load::<EngineConfig>(cc.storage, ENGINE_CONFIG_KEY).unwrap_or_default(),
         );
+        settings
+            .artist_mode
+            .start(&mut engine_config.write().pens_config.brush_config);
         let workspaces = load::<(Vec<WorkspaceListEntry>, usize)>(cc.storage, WORKSPACES_KEY)
             .map(|(entries, selected)| Workspaces::new(entries, selected))
             .unwrap_or_default();
@@ -217,9 +240,11 @@ impl RnoteApp {
             settings,
             workspaces,
             pens_sidebar: load(cc.storage, "pen-width-presets").unwrap_or_default(),
+            layers_panel: LayersPanel::default(),
             recognition: Recognition::default(),
             enrollment: Enrollment::new(load(cc.storage, HANDWRITING_KEY).unwrap_or_default()),
             color_picker,
+            pipette: None,
             colors: (Color32::BLACK, Color32::TRANSPARENT),
             settings_panel: SettingsPanel::default(),
             browser: WorkspaceBrowser::default(),
@@ -427,6 +452,9 @@ impl RnoteApp {
                 let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
             }
+            Action::ToggleArtistMode => {
+                self.set_artist_mode(ctx, !self.is_artist_mode_shown());
+            }
             Action::ToggleFocusMode => self.focus_mode = !self.focus_mode,
             Action::ToggleSnapPositions => {
                 let mut config = self.engine_config.write();
@@ -468,6 +496,7 @@ impl RnoteApp {
                     engine.change_pen_style(style) | engine.change_pen_style_override(None)
                 })
             }
+            Action::PickColor => self.pipette = Some(Pipette::default()),
             Action::SelectColorSetter(index) => {
                 let (stroke, fill) = &mut self.colors;
                 if self.color_picker.select_setter(index, stroke, fill) {
@@ -599,12 +628,20 @@ impl RnoteApp {
             return vec![];
         }
         [
-            (&self.settings.formula, Action::SelectionRecognizeFormula),
-            (&self.settings.text, Action::SelectionRecognizeText),
+            (
+                &self.settings.formula,
+                ModelId::Formula,
+                Action::SelectionRecognizeFormula,
+            ),
+            (
+                &self.settings.text,
+                ModelId::Text,
+                Action::SelectionRecognizeText,
+            ),
         ]
         .into_iter()
-        .filter(|(recognizer, _)| recognizer.available())
-        .map(|(_, action)| action)
+        .filter(|(recognizer, model, _)| recognizer.available(*model))
+        .map(|(.., action)| action)
         .collect()
     }
 
@@ -701,7 +738,7 @@ impl RnoteApp {
     }
 
     fn teach_handwriting(&mut self, ctx: &egui::Context) {
-        if !self.settings.text.available() {
+        if !self.settings.text.available(ModelId::Text) {
             self.toasts.dispatch_error(&tr(
                 "Enable the text recognizer and choose its program first",
             ));
@@ -786,6 +823,22 @@ impl RnoteApp {
         }
     }
 
+    /// Diagrams are drawn without any of the brushes.
+    fn is_artist_mode_shown(&self) -> bool {
+        self.settings.artist_mode.is_active() && !self.diagram.is_mode_active()
+    }
+
+    fn set_artist_mode(&mut self, ctx: &egui::Context, active: bool) {
+        self.settings.artist_mode.set_active(
+            active,
+            &mut self.engine_config.write().pens_config.brush_config,
+        );
+        self.apply(Engine::reinstall_pen_current_style);
+        if active {
+            self.perform(ctx, Action::SelectPenStyle(PenStyle::Brush));
+        }
+    }
+
     /// Keep each drawing tool's colors independent, including while editing a selection.
     fn apply_colors(&mut self) {
         let (stroke, fill) = (from_color32(self.colors.0), from_color32(self.colors.1));
@@ -818,6 +871,16 @@ impl RnoteApp {
             let flags = engine.take_ui_flags();
             if index == self.active && flags.deselect_color_setters {
                 self.color_picker.active_setter = None;
+            }
+            if index == self.active && flags.fill_open {
+                self.toasts.dispatch_text(
+                    &tr("This area isn't closed on this layer. Close its outline, or zoom out to see all of it."),
+                    TEXT_TOAST_TIMEOUT_DEFAULT,
+                );
+            }
+            if index == self.active && flags.layer_closed {
+                self.toasts
+                    .dispatch_once(&layers::closed_message(engine.engine()));
             }
             if index == self.active && flags.refresh_ui {
                 let format = engine.engine().document.config.format;
@@ -877,8 +940,10 @@ impl RnoteApp {
                     ui,
                     SettingsTarget {
                         app: &mut settings.general,
+                        artist_mode: &mut settings.artist_mode,
                         engine: &mut engine_config,
                         document: &mut document_config,
+                        document_presets: &mut settings.document_presets,
                         palette: &mut color_picker.setters,
                         formula: &mut settings.formula,
                         text: &mut settings.text,
@@ -903,6 +968,7 @@ impl RnoteApp {
     fn main_header(&mut self, ui: &mut egui::Ui, sidebar_pinned: bool, actions: &mut Vec<Action>) {
         let document = &self.documents[self.active];
         let engine = document.engine().map(|document| document.engine());
+        let was_artist = self.is_artist_mode_shown();
         let canvas_menu = &mut self.settings.canvas_menu;
         let app_menu = &mut self.settings.app_menu;
         {
@@ -919,6 +985,8 @@ impl RnoteApp {
         let pdf_page_mode_before = canvas_menu.pdf_page_mode;
         let was_diagram = self.diagram.is_mode_active();
         let mut diagram_mode = was_diagram;
+        let mut artist_mode = was_artist;
+        let mut layer_actions = Vec::new();
         MainHeader {
             title: &document.name(),
             subtitle: &document.location(),
@@ -931,8 +999,19 @@ impl RnoteApp {
             canvas_menu,
             collab: &mut self.collab.ui,
             diagram_mode: &mut diagram_mode,
+            artist_mode: &mut artist_mode,
+            layers: &mut |ui| {
+                if let Some(engine) = engine {
+                    layer_actions = self.layers_panel.show(ui, engine);
+                }
+            },
         }
         .show(ui, actions);
+        for action in layer_actions {
+            self.diagram.finish_label();
+            self.apply(|engine| engine.apply_layer_action(action));
+        }
+        let canvas_menu = &self.settings.canvas_menu;
         if canvas_menu.pdf_page_mode != pdf_page_mode_before {
             let layout = if canvas_menu.pdf_page_mode {
                 Layout::FixedSize
@@ -943,6 +1022,9 @@ impl RnoteApp {
         }
         if diagram_mode != was_diagram {
             self.diagram.set_mode_active(diagram_mode);
+        }
+        if artist_mode != was_artist {
+            actions.push(Action::ToggleArtistMode);
         }
         let canvas_menu = &self.settings.canvas_menu;
         let edited = (snap_positions, pen_sounds, visual_debug)
@@ -1071,6 +1153,9 @@ impl RnoteApp {
             if picked {
                 self.apply_colors();
             }
+            if std::mem::take(&mut self.color_picker.pick_from_canvas) {
+                actions.push(Action::PickColor);
+            }
         }
 
         let picker = overlay(
@@ -1113,16 +1198,68 @@ impl RnoteApp {
             };
             self.selection_overlays(ctx, canvas, actions);
             let mut pens_config = self.engine_config.read().pens_config.clone();
-            let edited = overlay(ctx, "penssidebar", canvas, pivot, pos, |ui| {
-                self.pens_sidebar.show(ui, pen, &mut pens_config, actions)
+            let mut edited = overlay(ctx, "penssidebar", canvas, pivot, pos, |ui| {
+                let artist_mode = &self.settings.artist_mode;
+                self.pens_sidebar
+                    .show(ui, pen, &mut pens_config, artist_mode, actions)
             });
+            let shown = |id| ctx.memory(|m| m.area_rect(overlay_id(id)));
+            if let Some(bar) = shown("penssidebar")
+                && penssidebar::has_options(pen, &pens_config)
+            {
+                // The wet tools have their own measured height. Never reuse it for a single button.
+                let (id, initial_height) = if pens_config.brush_config.style.paint()
+                    == crate::panels::model::BrushStyle::Watercolor
+                {
+                    ("penssidebar-wet", 158.0)
+                } else {
+                    ("penssidebar-options", 48.0)
+                };
+                let height = shown(id).map_or(initial_height, |rect| rect.height());
+                let (pivot, pos) = option_anchor(
+                    canvas,
+                    bar,
+                    height,
+                    matches!(menus::sidebar_side(&self.settings.app_menu), Side::Right),
+                );
+                edited |= overlay(ctx, id, canvas, pivot, pos, |ui| {
+                    penssidebar::show_options(ui, &mut pens_config)
+                });
+            }
             if edited {
-                pens_config.shaper_config.pencil =
-                    pens_config.brush_config.textured_options.clone();
+                if let rnote_compose::Style::Textured(pencil) = pens_config
+                    .brush_config
+                    .style_for(crate::panels::model::BrushStyle::Pencil)
+                {
+                    pens_config.shaper_config.pencil = pencil;
+                }
                 self.engine_config.write().pens_config = pens_config;
                 if pen != PenStyle::Typewriter {
                     self.apply(Engine::reinstall_pen_current_style);
                 }
+            }
+        }
+    }
+
+    fn pick_color(&mut self, ctx: &egui::Context, canvas: Rect) {
+        let Some(mut pipette) = self.pipette.take() else {
+            return;
+        };
+        let engine = self.engine();
+        let picked = pipette.show(ctx, canvas, |pos| {
+            let engine = engine?;
+            let pos = pos - canvas.min;
+            let pos = Vector2::new(pos.x.into(), pos.y.into());
+            let doc_pos = engine.camera.transform().inverse().transform_point2(pos);
+            engine.ink_color_at(doc_pos).map(to_color32)
+        });
+        match picked {
+            None => self.pipette = Some(pipette),
+            Some(Picked::Nothing) => {}
+            Some(Picked::Color(color)) => {
+                let (stroke, fill) = &mut self.colors;
+                self.color_picker.set_color(color, stroke, fill);
+                self.apply_colors();
             }
         }
     }
@@ -1297,6 +1434,49 @@ fn apply_document_config(engine: &mut Engine, config: DocumentConfig) -> WidgetF
     widget_flags
 }
 
+pub(crate) fn option_anchor(
+    canvas: Rect,
+    bar: Rect,
+    height: f32,
+    right: bool,
+) -> (Align2, egui::Pos2) {
+    const GAP: f32 = 8.0;
+    let room = bar.top() - canvas.top() - height;
+    if room >= 2.0 {
+        (
+            Align2::CENTER_BOTTOM,
+            bar.center_top() - vec2(0.0, room.min(GAP)),
+        )
+    } else if right {
+        (Align2::RIGHT_TOP, bar.left_top() - vec2(GAP, 0.0))
+    } else {
+        (Align2::LEFT_TOP, bar.right_top() + vec2(GAP, 0.0))
+    }
+}
+
+#[test]
+fn brush_options_stay_above_the_centered_bar_when_space_allows() {
+    let canvas = Rect::from_min_size(egui::pos2(20., 60.), vec2(540., 520.));
+    for right in [true, false] {
+        let bar = Rect::from_center_size(
+            egui::pos2(if right { 518. } else { 62. }, canvas.center().y),
+            vec2(48., 412.),
+        );
+        assert_eq!(
+            option_anchor(canvas, bar, 48., right),
+            (Align2::CENTER_BOTTOM, bar.center_top() - vec2(0., 6.))
+        );
+        let (pivot, pos) = option_anchor(canvas, bar, 140., right);
+        let wet = pivot.anchor_size(pos, vec2(48., 140.));
+        assert!(!wet.intersects(bar) && canvas.contains_rect(wet));
+        assert_eq!(wet.top(), bar.top());
+    }
+}
+
+fn overlay_id(id: &str) -> egui::Id {
+    egui::Id::NULL.with(("overlay", id))
+}
+
 /// A floating toolbar (`.overlay_toolbar`) above the canvas, which shields the canvas from input.
 fn overlay<R>(
     ctx: &egui::Context,
@@ -1306,7 +1486,7 @@ fn overlay<R>(
     pos: egui::Pos2,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    egui::Area::new(egui::Id::NULL.with(("overlay", id)))
+    egui::Area::new(overlay_id(id))
         .order(egui::Order::Middle)
         .pivot(pivot)
         .fixed_pos(pos)
@@ -1334,6 +1514,7 @@ impl eframe::App for RnoteApp {
         let side = menus::sidebar_side(&self.settings.app_menu);
         let sidebar_frame = egui::Frame::new().fill(theme::palette(ui).sidebar_bg);
         if sidebar_pinned {
+            let max_width = (window_width - MainHeader::MIN_WIDTH).clamp(SIDEBAR_MIN_WIDTH, 640.0);
             let panel = match side {
                 Side::Left => egui::Panel::left("sidebar"),
                 Side::Right => egui::Panel::right("sidebar"),
@@ -1341,7 +1522,7 @@ impl eframe::App for RnoteApp {
             panel
                 .resizable(true)
                 .default_size(sidebar_width)
-                .size_range(280.0..=640.0)
+                .size_range(280.0..=max_width)
                 .frame(sidebar_frame)
                 .show(ui, |ui| self.sidebar(ui, false, &mut actions));
         }
@@ -1361,6 +1542,7 @@ impl eframe::App for RnoteApp {
                 .show_separator_line(true)
                 .show(ui, |ui| self.tab_bar(ui, &mut actions));
         }
+        self.clipboard.poll(&ctx);
         let samples = self.input.poll(&ctx);
         let pen_recently_active = self.input.pen_recently_active();
         let (canvas, canvas_layer) = egui::CentralPanel::default()
@@ -1583,6 +1765,7 @@ impl eframe::App for RnoteApp {
                 self.settings.sidebar_shown = false;
             }
         }
+        self.pick_color(&ctx, canvas);
         self.toasts.show(&ctx, &mut actions);
         self.windows(&ctx);
 

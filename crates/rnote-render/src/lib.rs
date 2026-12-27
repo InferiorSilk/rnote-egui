@@ -1,6 +1,7 @@
 //! Pure-Rust rendering backend for Rnote: piet render context, SVG and PDF generation, SVG rasterization.
 
 mod context;
+mod labels;
 mod limits;
 mod pdf;
 mod raster;
@@ -8,9 +9,10 @@ mod svg;
 mod text;
 
 pub use context::{Brush, Image, RenderCx};
+pub use labels::{LabelShape, render_labels};
 pub use limits::{RENDER_LIMITS, SYNC_LIMITS, SvgLimits, check_svg_limits};
 pub use pdf::{PdfPage, svg_pages_to_pdf};
-pub use raster::{rasterize_svg, rasterize_svg_tree_region, render_raster};
+pub use raster::{SvgScene, rasterize_bitmap, rasterize_svg, render_raster};
 use std::sync::{Arc, LazyLock, RwLock};
 pub use svg::{render_svg, with_svg_text};
 pub use text::{Text, TextLayout, TextLayoutBuilder, font_families, register_font};

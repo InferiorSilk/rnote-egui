@@ -103,6 +103,7 @@ impl ShaperConfig {
         match &self.style {
             ShaperStyle::Textured => {
                 let mut pencil = self.pencil.clone();
+                pencil.medium = rnote_compose::style::textured::Medium::Pencil;
                 pencil.stroke_width = self.smooth_options.stroke_width;
                 pencil.stroke_color = self.smooth_options.stroke_color;
                 pencil.pressure_curve = rnote_compose::style::PressureCurve::Const;

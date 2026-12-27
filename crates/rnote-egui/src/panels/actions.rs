@@ -38,6 +38,8 @@ pub enum Action {
     Donate,
     About,
     ToggleFullscreen,
+    ToggleArtistMode,
+    PickColor,
     ToggleFocusMode,
     OpenAppMenu,
     OpenCanvasMenu,

@@ -247,6 +247,27 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
     v
 }
 
+/// Keep the track behind an opaque thumb, as in the README's Dash & dot panel.
+/// Apply only within the slider's own UI so regular buttons stay translucent.
+pub fn style_slider(ui: &mut Ui) {
+    let p = palette(ui);
+    let dark = ui.visuals().dark_mode;
+    ui.spacing_mut().slider_rail_height = 5.;
+    let visuals = ui.visuals_mut();
+    visuals.selection.bg_fill = p.accent;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+    let widgets = &mut visuals.widgets;
+    for (state, shade) in [
+        (&mut widgets.inactive, if dark { 64 } else { 231 }),
+        (&mut widgets.hovered, if dark { 76 } else { 217 }),
+        (&mut widgets.active, if dark { 84 } else { 206 }),
+    ] {
+        state.bg_fill = Color32::from_gray(shade);
+        state.fg_stroke = Stroke::new(2.4, p.fg);
+        state.corner_radius = CornerRadius::same(3);
+    }
+}
+
 /// The header bar: flat background with a bottom shade (`top-bar-style: raised`).
 pub fn headerbar_frame(ui: &Ui) -> Frame {
     Frame::new()

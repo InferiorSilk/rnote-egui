@@ -1,11 +1,15 @@
 pub mod actions;
+pub mod artistmode;
+pub mod brushlibrary;
 pub mod collab;
 pub mod diagram;
 pub mod dialogs;
+pub mod documentpresets;
 pub mod fileops;
 pub mod form;
 pub mod headerbar;
 pub mod labels;
+pub mod layers;
 pub mod menus;
 pub mod model;
 pub mod overlays;

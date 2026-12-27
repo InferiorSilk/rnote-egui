@@ -78,6 +78,11 @@ impl PensConfig {
                 BrushStyle::Textured => {
                     self.brush_config.textured_options.stroke_color = Some(stroke)
                 }
+                brush => {
+                    if let Some(style) = self.brush_config.library_style_of_mut(brush.paint()) {
+                        style.set_stroke_color(stroke);
+                    }
+                }
             },
             PenStyle::Shaper => match self.shaper_config.style {
                 ShaperStyle::Smooth | ShaperStyle::Textured => {

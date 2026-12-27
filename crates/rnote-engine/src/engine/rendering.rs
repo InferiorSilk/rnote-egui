@@ -3,6 +3,8 @@ use super::frame::{push_border, push_fill, rgba};
 use crate::document::background::PatternStyle;
 use crate::drawable::DrawableOnDoc;
 use crate::engine::visual_debug;
+use crate::store::StrokeKey;
+use crate::store::chrono_comp::StrokeLayer;
 use crate::{Document, Image, engine_view};
 use crate::{Engine, WidgetFlags};
 use kurbo::{Affine, Rect};
@@ -13,6 +15,7 @@ use rnote_compose::ext::AabbExt;
 use rnote_compose::{SplitOrder, color};
 use rnote_frame::{Blend, Command, Frame, Texture};
 use std::sync::LazyLock;
+use std::time::Instant;
 use tracing::error;
 
 impl Engine {
@@ -51,6 +54,9 @@ impl Engine {
         self.background_tile_texture.take();
         self.origin_indicator_texture.take();
         self.highlight_cache.get_mut().unwrap().take();
+        for painting in self.watercolor.get_mut().unwrap().values_mut() {
+            painting.clear_images();
+        }
         widget_flags.redraw = true;
         widget_flags
     }
@@ -96,6 +102,81 @@ impl Engine {
         widget_flags
     }
 
+    fn push_strokes(&self, frame: &mut Frame, transform: Affine) {
+        let keys = self
+            .store
+            .stroke_keys_as_rendered_intersecting_bounds(self.camera.viewport());
+        let watercolor = self
+            .store
+            .strokes_as_rendered_where(super::watercolor::is_watercolor);
+        let (mut keys, mut watercolor) = (&keys[..], &watercolor[..]);
+        let deadline = Instant::now() + super::watercolor::PAINTING_TIME;
+        self.watercolor
+            .lock()
+            .unwrap()
+            .retain(|&id, _| self.store.layers().index(id).is_some());
+
+        for &page in self.store.split_off_layer(&mut keys, None, |&key| key) {
+            self.store
+                .push_stroke_key_to_frame(frame, page, transform, Blend::SourceOver);
+        }
+        self.store
+            .split_off_layer(&mut watercolor, None, |&(key, _)| key);
+        for layer in self.store.layers().iter().filter(|layer| layer.visible) {
+            let id = Some(layer.id);
+            let keys = self.store.split_off_layer(&mut keys, id, |&key| key);
+            let watercolor = self
+                .store
+                .split_off_layer(&mut watercolor, id, |&(key, _)| key);
+            let highlighter = keys.partition_point(|&key| {
+                self.store.layer(key).unwrap_or_default() != StrokeLayer::Highlighter
+            });
+            let (keys, highlighter_keys) = keys.split_at(highlighter);
+
+            let merged = self.push_back_strokes(frame, keys, transform);
+            if let Err(err) = self.push_watercolor(frame, layer.id, watercolor, deadline, transform)
+            {
+                error!("Rendering watercolor failed: {err}");
+            }
+            if let Err(err) = self.push_highlights(frame, layer.id, merged, transform) {
+                error!("Rendering merged highlights failed: {err}");
+            }
+            for &key in highlighter_keys {
+                self.store
+                    .push_stroke_key_to_frame(frame, key, transform, Blend::Multiply);
+            }
+        }
+    }
+
+    /// Returns the merged highlights and leaves out watercolor, which are both drawn as a whole.
+    fn push_back_strokes(
+        &self,
+        frame: &mut Frame,
+        keys: &[StrokeKey],
+        transform: Affine,
+    ) -> Vec<StrokeKey> {
+        let mut merged = Vec::new();
+        for &key in keys {
+            let Some(stroke) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            if super::watercolor::is_watercolor(stroke) {
+                continue;
+            }
+            if super::highlights::merged(stroke) {
+                merged.push(key);
+            } else if self.store.has_live_ink(key) {
+                if let Err(err) = self.push_live_ink(frame, key, transform) {
+                    error!("Rendering live ink failed: {err}");
+                }
+            } else {
+                self.store
+                    .push_stroke_key_to_frame(frame, key, transform, Blend::SourceOver);
+            }
+        }
+        merged
+    }
+
     /// Renders the entire engine (doc, pens, strokes, selection, ..) into a frame in surface coordinates.
     ///
     /// `surface_bounds` are the bounds of the canvas surface.
@@ -117,45 +198,8 @@ impl Engine {
         self.push_background(&mut frame, transform);
         self.push_format_borders(&mut frame, transform);
 
-        let (non_highlighter_keys, highlighter_keys) = self
-            .store
-            .stroke_keys_as_rendered_intersecting_bounds_partitioned(self.camera.viewport());
-        let mut merged = Vec::new();
-        for key in non_highlighter_keys {
-            if self
-                .store
-                .get_stroke_ref(key)
-                .is_some_and(super::highlights::merged)
-            {
-                merged.push(self.store.get_stroke_arc(key).unwrap());
-            } else if self.store.has_live_ink(key)
-                && let Some(stroke) = self.store.get_stroke_ref(key)
-            {
-                use crate::Drawable;
-                use rnote_compose::shapes::Shapeable;
-                if let Some(bounds) = stroke.bounds().intersection(&self.camera.viewport()) {
-                    let screen = self.camera.transform_bounds(bounds).loosened(1.);
-                    if let Err(err) =
-                        super::frame::push_rasterized(&mut frame, screen, scale_factor, |cx| {
-                            cx.transform(transform);
-                            stroke.draw(cx, self.camera.image_scale())
-                        })
-                    {
-                        error!("Rendering live ink failed: {err}");
-                    }
-                }
-            } else {
-                self.store
-                    .push_stroke_key_to_frame(&mut frame, key, transform, Blend::SourceOver);
-            }
-        }
-        if let Err(err) = self.push_highlights(&mut frame, merged, transform) {
-            error!("Rendering merged highlights failed: {err}");
-        }
-        for key in highlighter_keys {
-            self.store
-                .push_stroke_key_to_frame(&mut frame, key, transform, Blend::Multiply);
-        }
+        self.push_strokes(&mut frame, transform);
+        self.push_paper(&mut frame, transform);
         frame.push(Command::PopClip);
 
         self.push_origin_indicator(&mut frame, transform);
@@ -243,6 +287,20 @@ impl Engine {
                     blend: Blend::SourceOver,
                 });
             }
+        }
+    }
+
+    /// Lays the paper over the page and everything drawn on it.
+    fn push_paper(&self, frame: &mut Frame, transform: Affine) {
+        let pixel = 1.0 / self.camera.total_zoom();
+        if let Some(paper) = self.document.config.background.paper_layer()
+            && let Some(visible) = self
+                .camera
+                .viewport()
+                .loosened(pixel)
+                .intersection(&self.document.bounds())
+        {
+            frame.push(paper.command(visible, transform));
         }
     }
 

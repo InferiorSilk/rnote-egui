@@ -14,6 +14,10 @@ const FONT: &[u8] = include_bytes!("../data/fonts/XCharter-Math.otf");
 /// How the SVG renderer writes its only paint, which it does not let callers choose.
 const DEFAULT_PAINT: &str = "\"black\"";
 
+/// Room around tables, as the delimiters may be a bit shorter than what is between them.
+const TABLE_PADDING: &str =
+    r#"<mpadded width="+0.3em" lspace="0.15em" height="+0.3em" depth="+0.3em">"#;
+
 /// What a typeset formula was made from, which allows changing it later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename = "formula")]
@@ -33,7 +37,9 @@ pub fn latex_to_svg(latex: &str, font_size: f64, color: Color) -> anyhow::Result
     let mathml = converter
         .convert_with_local_state(latex, MathDisplay::Block)
         .map_err(|e| anyhow!("invalid LaTeX, Err: {e:?}"))?
-        .mathml;
+        .mathml
+        .replace("<mtable", &format!("{TABLE_PADDING}<mtable"))
+        .replace("</mtable>", "</mtable></mpadded>");
     let document = mathmlparser::parse(mathml.as_bytes())
         .map_err(|e| anyhow!("reading the formula failed, Err: {e:?}"))?;
     let font = Shaper::from_static(FONT, 0).context("the math font is unusable")?;
@@ -74,6 +80,32 @@ mod tests {
         assert!(tree.size().height() > 32.0);
         assert!(svg.contains("<path") && !svg.contains(DEFAULT_PAINT));
         assert!(svg.contains("rgba(255,000,000,1.000)"));
+    }
+
+    #[test]
+    fn brackets_are_as_tall_as_their_matrix() {
+        fn bounds(group: &usvg::Group, all: &mut Vec<usvg::Rect>) {
+            for node in group.children() {
+                match node {
+                    usvg::Node::Group(group) => bounds(group, all),
+                    node => all.push(node.abs_bounding_box()),
+                }
+            }
+        }
+        let latex = r"\begin{bmatrix}3&3&9\\4&1&5\\1&0&2\end{bmatrix}";
+        let svg = latex_to_svg(latex, 32.0, Color::BLACK).unwrap();
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let mut glyphs = vec![];
+        bounds(tree.root(), &mut glyphs);
+        glyphs.sort_by(|a, b| a.left().total_cmp(&b.left()));
+
+        let [bracket, digits @ .., _] = &glyphs[..] else {
+            panic!("nothing was drawn");
+        };
+        assert!(digits.len() >= 9);
+        for digit in digits {
+            assert!(bracket.top() < digit.top() && digit.bottom() < bracket.bottom());
+        }
     }
 
     #[test]

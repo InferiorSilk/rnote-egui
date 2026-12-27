@@ -1,7 +1,8 @@
 //! Recognizes the intended geometric shape of a freehand stroke.
 
-use super::arc::fit_arc;
+use super::arc::{fit_arc, fit_circle};
 use super::spline::{Spline, fit_spline};
+use super::squaring::{common_orientation, square_up};
 use super::{
     chord_parameters, dedup_points, extent, fit_line, mean, path_length, project_onto, triangle,
 };
@@ -32,7 +33,11 @@ const CORNER_WINDOW: usize = 5;
 const MIN_CORNER_TURN: f64 = 26.0 * PI / 180.0;
 const MAX_CORNERS: usize = 20;
 /// Maximum mean deviation from a fitted ellipse, relative to the stroke extent.
-const ELLIPSE_TOLERANCE: f64 = 0.032;
+const ELLIPSE_TOLERANCE: f64 = 0.042;
+/// Ellipses whose radii have at least this ratio are meant as circles.
+const CIRCLE_RATIO: f64 = 0.72;
+/// Round strokes going at least this far around their center are closed.
+const CLOSING_SWEEP: f64 = 290.0 * PI / 180.0;
 /// Maximum deviation from a fitted curve, relative to the stroke extent.
 const CURVE_TOLERANCE: f64 = 0.04;
 /// A single curve deviating more than this is replaced by a spline following the stroke closely.
@@ -145,7 +150,7 @@ pub fn recognize_shape(input: &[Vector2]) -> Option<RecognizedShape> {
     if let Some(outline) = closed_outline(&points) {
         recognize_closed(&outline)
     } else {
-        recognize_open(&points)
+        recognize_unclosed_ellipse(&points).or_else(|| recognize_open(&points))
     }
 }
 
@@ -183,11 +188,41 @@ fn recognize_closed(outline: &[Vector2]) -> Option<RecognizedShape> {
     }
 
     let ellipse = ellipse.filter(|_| ellipse_error < ELLIPSE_TOLERANCE)?;
-    let anchor = ellipse.affine.translation;
-    Some(RecognizedShape {
+    Some(ellipse_shape(ellipse, outline))
+}
+
+/// Recognizes circles and ellipses whose ends are too far apart for a closed outline.
+fn recognize_unclosed_ellipse(points: &[Vector2]) -> Option<RecognizedShape> {
+    let ellipse = fit_ellipse(points)?;
+    let center = ellipse.affine.translation;
+    let sweep: f64 = points
+        .windows(2)
+        .map(|w| (w[0] - center).angle_to(w[1] - center))
+        .sum();
+    if sweep.abs() < CLOSING_SWEEP {
+        return None;
+    }
+    let ellipse_error = mean_distance(points, &ellipse_outline(&ellipse), true);
+    let has_corners = fit_corners(points, false)
+        .is_some_and(|corners| mean_distance(points, &corners, false) < ellipse_error * 0.85);
+    (!has_corners && ellipse_error < extent(points) * ELLIPSE_TOLERANCE)
+        .then(|| ellipse_shape(ellipse, points))
+}
+
+/// Makes the ellipse a circle if it is almost one.
+fn ellipse_shape(mut ellipse: Ellipse, points: &[Vector2]) -> RecognizedShape {
+    if ellipse.radii.min_element() > ellipse.radii.max_element() * CIRCLE_RATIO
+        && let Some((center, radius)) = fit_circle(points)
+    {
+        ellipse = Ellipse {
+            radii: Vector2::splat(radius),
+            affine: DAffine2::from_translation(center),
+        };
+    }
+    RecognizedShape {
+        anchor: ellipse.affine.translation,
         figure: Shape::Ellipse(ellipse).into(),
-        anchor,
-    })
+    }
 }
 
 fn recognize_open(points: &[Vector2]) -> Option<RecognizedShape> {
@@ -213,7 +248,7 @@ fn recognize_open(points: &[Vector2]) -> Option<RecognizedShape> {
     };
 
     let figure = if use_polyline {
-        let (_, corners) = polyline?;
+        let corners = square_up(&polyline?.1);
         Shape::Polyline(Polyline {
             start: corners[0],
             path: corners[1..].to_vec(),
@@ -291,18 +326,7 @@ fn fit_rectangle(corners: &[Vector2]) -> Option<Rectangle> {
         return None;
     }
 
-    // The orientation as the length weighted mean of the edge angles, which repeat every 90°.
-    let (sin, cos) = edges.iter().fold((0.0, 0.0), |(sin, cos), edge| {
-        let quadrupled = 4.0 * edge.y.atan2(edge.x);
-        (
-            sin + edge.length() * quadrupled.sin(),
-            cos + edge.length() * quadrupled.cos(),
-        )
-    });
-    let mut angle = f64::atan2(sin, cos) / 4.0;
-    if angle.abs() < AXIS_SNAP {
-        angle = 0.0;
-    }
+    let angle = common_orientation(&edges);
 
     let axis = Vector2::new(angle.cos(), angle.sin());
     let normal = axis.perp();
@@ -343,22 +367,16 @@ fn fit_ellipse(outline: &[Vector2]) -> Option<Ellipse> {
     if radii.min_element() <= 0.0 {
         return None;
     }
-    let circular = radii.min_element() / radii.max_element() > 0.85;
 
     let mut angle = axis.y.atan2(axis.x);
     let quarter = (angle / FRAC_PI_2).round() * FRAC_PI_2;
-    if circular {
-        angle = 0.0;
-    } else if (angle - quarter).abs() < AXIS_SNAP * 1.5 {
+    if (angle - quarter).abs() < AXIS_SNAP * 1.5 {
         angle = quarter;
     }
     axis = Vector2::new(angle.cos(), angle.sin());
 
     let (mins, maxs) = bounds_in(axis);
-    let mut radii = (maxs - mins) * 0.5;
-    if circular {
-        radii = Vector2::splat((radii.x + radii.y) * 0.5);
-    }
+    let radii = (maxs - mins) * 0.5;
     let local_center = (mins + maxs) * 0.5;
     let center = axis * local_center.x + axis.perp() * local_center.y;
 
@@ -784,9 +802,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn winding_curves_become_splines() {
-        let hook = through(&[
+    fn hook() -> Vec<Vector2> {
+        through(&[
             (1845., 190.),
             (1765., 320.),
             (1850., 410.),
@@ -801,7 +818,12 @@ mod tests {
             (500., 980.),
             (440., 820.),
             (415., 705.),
-        ]);
+        ])
+    }
+
+    #[test]
+    fn winding_curves_become_splines() {
+        let hook = hook();
         let double_loop = through(&[
             (1055., 177.),
             (960., 150.),
@@ -838,7 +860,7 @@ mod tests {
                 .iter()
                 .map(|&p| mean_distance(&[p], &fitted, false))
                 .fold(0.0, f64::max);
-            assert!(deviation < extent(&drawn) * 0.015, "{deviation}");
+            assert!(deviation < extent(&drawn) * 0.022, "{deviation}");
         }
     }
 
@@ -860,6 +882,46 @@ mod tests {
             assert_eq!(circle.radii.x, circle.radii.y);
             assert!((circle.radii.x - 100.0).abs() < 6.0);
         }
+    }
+
+    #[test]
+    fn clumsy_circles_become_circles() {
+        for (rx, ry, turns) in [
+            (100.0, 100.0, 0.83),
+            (100.0, 88.0, 0.88),
+            (100.0, 78.0, 1.0),
+            (78.0, 100.0, 1.05),
+        ] {
+            let shape = shape_of(&oval(rx, ry, 0.0, turns));
+            let Some(Shape::Ellipse(circle)) = shape else {
+                panic!("not a circle: {shape:?}");
+            };
+            assert_eq!(circle.radii.x, circle.radii.y);
+            assert!((circle.radii.x - (rx + ry) / 2.0).abs() < 6.0);
+        }
+    }
+
+    #[test]
+    fn unclosed_ellipses_and_rectangles_keep_their_kind() {
+        let shape = shape_of(&oval(150.0, 70.0, 0.0, 0.87));
+        assert!(matches!(shape, Some(Shape::Ellipse(_))), "{shape:?}");
+        let square = [(60., 0.), (200., 0.), (200., 200.), (0., 200.), (0., 0.)];
+        let shape = shape_of(&trace(&square));
+        assert!(!matches!(shape, Some(Shape::Ellipse(_))), "{shape:?}");
+    }
+
+    #[test]
+    fn trembling_does_not_show_in_long_curves() {
+        let size = extent(&hook());
+        let drawn: Vec<Vector2> = resample(&hook(), 600)
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| p + Vector2::splat((i as f64 * TAU / 100.0).sin() * size * 0.008))
+            .collect();
+        let Some(Figure::Spline(spline)) = recognize_shape(&drawn).map(|r| r.figure) else {
+            panic!("not a spline");
+        };
+        assert!(spline.segments.len() <= 4, "{}", spline.segments.len());
     }
 
     #[test]
@@ -935,6 +997,22 @@ mod tests {
             matches!(&shape, Some(Shape::Polyline(p)) if p.path.len() == 2),
             "{shape:?}"
         );
+    }
+
+    #[test]
+    fn drawn_brackets_are_squared() {
+        let drawn = trace(&[(0.0, 150.0), (-6.0, 0.0), (545.0, 14.0), (539.0, 157.0)]);
+        let Some(Shape::Polyline(bracket)) = shape_of(&drawn) else {
+            panic!("no polyline");
+        };
+        let [a, b, c] = bracket.path[..] else {
+            panic!("{bracket:?}");
+        };
+        assert!(
+            (a.y - b.y).abs() < 1e-6 && (b.x - c.x).abs() < 1e-6,
+            "{bracket:?}"
+        );
+        assert!((bracket.start.y - c.y).abs() < 1e-6, "{bracket:?}");
     }
 
     /// Hand drawn polygons: unevenly bowed edges, many corners, ends not quite meeting.

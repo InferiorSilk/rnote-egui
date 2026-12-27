@@ -46,6 +46,12 @@ pub struct EraserConfig {
     pub width: f64,
     #[serde(rename = "style")]
     pub style: EraserStyle,
+    /// For how many steps the watercolor on the paper dried before erasing.
+    #[serde(skip)]
+    pub(crate) watercolor_rest: u16,
+    /// Whether the watercolor on the paper does not dry while erasing.
+    #[serde(skip)]
+    pub(crate) watercolor_stays_wet: bool,
 }
 
 impl Default for EraserConfig {
@@ -53,6 +59,8 @@ impl Default for EraserConfig {
         Self {
             width: Self::WIDTH_DEFAULT,
             style: EraserStyle::default(),
+            watercolor_rest: u16::MAX,
+            watercolor_stays_wet: false,
         }
     }
 }

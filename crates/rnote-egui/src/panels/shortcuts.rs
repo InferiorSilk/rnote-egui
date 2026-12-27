@@ -126,10 +126,26 @@ pub fn sections() -> Vec<(String, Vec<Binding>)> {
                     Action::ToggleFullscreen,
                     "Toggle Fullscreen",
                 ),
+                app(
+                    CTRL_SHIFT,
+                    Key::B,
+                    Action::ToggleArtistMode,
+                    "Toggle Artist Mode",
+                ),
             ])
             .collect(),
         ),
-        (tr("Navigation"), pens.chain(colors).collect()),
+        (
+            tr("Navigation"),
+            pens.chain(colors)
+                .chain([app(
+                    CTRL_SHIFT,
+                    Key::C,
+                    Action::PickColor,
+                    "Pick a Color from the Canvas",
+                )])
+                .collect(),
+        ),
         (
             tr("View"),
             vec![
@@ -430,6 +446,7 @@ mod tests {
             (CTRL_ALT, Key::Num3, Action::SelectColorSetter(2)),
             (ALT, Key::Num3, Action::ActivateTab(2)),
             (NONE, Key::F11, Action::ToggleFullscreen),
+            (CTRL_SHIFT, Key::B, Action::ToggleArtistMode),
         ];
         for (modifiers, key, expected) in expected {
             assert_eq!(

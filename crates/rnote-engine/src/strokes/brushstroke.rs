@@ -11,6 +11,7 @@ use rnote_compose::ext::AabbExt;
 use rnote_compose::penpath::{Element, Segment};
 use rnote_compose::shapes::Shapeable;
 use rnote_compose::style::Composer;
+use rnote_compose::style::textured::{Medium, MediumPainter};
 use rnote_compose::{PenPath, Style};
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -28,6 +29,9 @@ pub struct BrushStroke {
     /// Segment index and distance before the latest batch, then total distance.
     #[serde(skip)]
     dash_progress: Option<(usize, f64, f64)>,
+    /// The number of segments and the bounds of the path without the stroke width.
+    #[serde(skip)]
+    path_bounds: Option<(usize, Aabb)>,
 }
 
 impl Content for BrushStroke {
@@ -51,6 +55,24 @@ impl Content for BrushStroke {
                 viewport,
             });
         };
+        if let Style::Textured(options) = &self.style
+            && options.medium != Medium::Dots
+        {
+            let mut painter = MediumPainter::new(
+                self.path.start,
+                options,
+                Vector2::ZERO,
+                image_scale,
+                Some(bounds),
+            );
+            painter.append(&self.path.segments);
+            let images = painter.images().into_iter().map(Image::from).collect();
+            return Ok(if partial {
+                GeneratedContentImages::Partial { images, viewport }
+            } else {
+                GeneratedContentImages::Full(images)
+            });
+        }
         let bounds_extents = bounds.extents();
 
         let image_size_condition = bounds_extents[0] < IMAGES_SIZE_THRESHOLD / image_scale
@@ -68,6 +90,7 @@ impl Content for BrushStroke {
             || image_size_condition
             || stroke_width_condition
             || stroke_opacity_condition
+            || Self::needs_single_fill(&self.style)
         {
             // generate a single image when bounds are smaller than threshold
             match &self.style {
@@ -211,6 +234,7 @@ impl Content for BrushStroke {
 
     fn update_geometry(&mut self) {
         self.dash_progress = None;
+        self.update_path_bounds();
         self.hitboxes = self.gen_hitboxes_int();
     }
 }
@@ -235,10 +259,14 @@ impl Drawable for BrushStroke {
 
 impl Shapeable for BrushStroke {
     fn bounds(&self) -> Aabb {
+        let path_bounds = match self.path_bounds {
+            Some((n_segments, bounds)) if n_segments == self.path.segments.len() => bounds,
+            _ => self.path.bounds(),
+        };
         match &self.style {
-            Style::Smooth(options) => self.path.composed_bounds(options),
+            Style::Smooth(options) => path_bounds.loosened(options.stroke_width * 0.5),
             Style::Rough(_options) => unimplemented!(),
-            Style::Textured(options) => self.path.composed_bounds(options),
+            Style::Textured(options) => path_bounds.loosened(options.bounds_margin()),
         }
     }
 
@@ -254,12 +282,24 @@ impl Shapeable for BrushStroke {
 impl Transformable for BrushStroke {
     fn translate(&mut self, offset: Vector2) {
         self.path.translate(offset);
+        if let Some((_, bounds)) = &mut self.path_bounds {
+            *bounds = bounds.translate(offset);
+        }
     }
     fn rotate(&mut self, angle: f64, center: Vector2) {
         self.path.rotate(angle, center);
+        self.update_path_bounds();
+        if let Style::Smooth(options) = &mut self.style
+            && let Some(nib) = &mut options.nib
+        {
+            nib.angle += angle;
+        }
     }
     fn scale(&mut self, scale: Vector2) {
         self.path.scale(scale);
+        if let Some((_, bounds)) = &mut self.path_bounds {
+            *bounds = Aabb::new_positive(bounds.mins * scale, bounds.maxs * scale);
+        }
         // Using the geometric mean behaves the best when scaling non-uniformly.
         let scale_scalar = (scale[0] * scale[1]).sqrt();
         self.style
@@ -281,6 +321,7 @@ impl BrushStroke {
             style,
             hitboxes: vec![],
             dash_progress: None,
+            path_bounds: None,
         };
         new_brushstroke.update_geometry();
 
@@ -293,22 +334,48 @@ impl BrushStroke {
 
     pub fn extend_w_segments(&mut self, segments: impl IntoIterator<Item = Segment>) {
         let start = self.path.segments.len();
+        let end = self
+            .path
+            .segments
+            .last()
+            .map_or(self.path.start, Segment::end);
         self.path.extend(segments);
-        if matches!(&self.style,Style::Smooth(o) if !o.piet_stroke_style.dash_pattern.is_empty()) {
+        if let Some((n_segments, bounds)) = &mut self.path_bounds
+            && *n_segments == start
+        {
+            let added = PenPath::new_w_segments(end, self.path.segments[start..].iter().copied());
+            bounds.merge(&added.bounds());
+            *n_segments = self.path.segments.len();
+        } else {
+            self.path_bounds = None;
+        }
+        if let Style::Smooth(options) = &self.style
+            && !options.piet_stroke_style.dash_pattern.is_empty()
+        {
             let before = self
                 .dash_progress
                 .map(|(_, _, d)| d)
-                .unwrap_or_else(|| self.path.ink_length(0..start));
+                .unwrap_or_else(|| self.path.dash_distance(0..start, options));
             self.dash_progress = Some((
                 start,
                 before,
-                before + self.path.ink_length(start..self.path.segments.len()),
+                before
+                    + self
+                        .path
+                        .dash_distance(start..self.path.segments.len(), options),
             ));
         }
     }
 
     pub(crate) fn needs_single_fill(style: &Style) -> bool {
-        matches!(style, Style::Smooth(options) if options.merge_highlights || options.stroke_color.is_some_and(|color|color.a<1.))
+        match style {
+            Style::Smooth(options) => {
+                options.merge_highlights || options.stroke_color.is_some_and(|color| color.a < 1.)
+            }
+            // The marks of a medium depend on everything drawn before in the stroke.
+            Style::Textured(options) => options.medium != Medium::Dots,
+            Style::Rough(_) => false,
+        }
     }
 
     pub(crate) fn dash_distance(&self) -> f64 {
@@ -319,6 +386,10 @@ impl BrushStroke {
     pub fn replace_path(&mut self, path: PenPath) {
         self.path = path;
         self.update_geometry();
+    }
+
+    fn update_path_bounds(&mut self) {
+        self.path_bounds = Some((self.path.segments.len(), self.path.bounds()));
     }
 
     // internal method generating the current hitboxes.
@@ -362,7 +433,7 @@ impl BrushStroke {
                         .dash_progress
                         .filter(|(i, _, _)| *i == start)
                         .map(|(_, before, _)| before)
-                        .unwrap_or_else(|| self.path.ink_length(0..start));
+                        .unwrap_or_else(|| self.path.dash_distance(0..start, options));
                 }
                 let image = Image::gen_with_piet(
                     |piet_cx| {
@@ -412,5 +483,46 @@ impl BrushStroke {
         };
 
         Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kept_bounds_follow_every_change_of_the_path() {
+        let segments = |from: u32| {
+            (from..from + 5).map(|i| {
+                let x = f64::from(i);
+                Segment::CubBezTo {
+                    cp1: Vector2::new(x * 9., -x),
+                    cp2: Vector2::new(x * 11., x * 3.),
+                    end: Element::new(Vector2::new(x * 10., (x * 2.).sin() * 30.), 0.5),
+                }
+            })
+        };
+        let start = Element::new(Vector2::new(1., 2.), 0.5);
+        let mut stroke = BrushStroke::new(start, Style::default());
+        let check = |stroke: &BrushStroke| {
+            let fresh = BrushStroke::from_penpath(stroke.path.clone(), stroke.style.clone());
+            let (kept, fresh) = (stroke.bounds(), fresh.bounds());
+            assert!((kept.mins - fresh.mins).abs().max_element() < 1e-9);
+            assert!((kept.maxs - fresh.maxs).abs().max_element() < 1e-9);
+        };
+        stroke.extend_w_segments(segments(0));
+        check(&stroke);
+        stroke.extend_w_segments(segments(5));
+        check(&stroke);
+        stroke.translate(Vector2::new(30., -7.));
+        check(&stroke);
+        stroke.rotate(0.7, Vector2::new(5., 5.));
+        check(&stroke);
+        stroke.scale(Vector2::new(2., 0.5));
+        check(&stroke);
+        stroke.path.segments.clear();
+        check(&stroke);
+        stroke.extend_w_segments(segments(20).chain(segments(25)));
+        check(&stroke);
     }
 }

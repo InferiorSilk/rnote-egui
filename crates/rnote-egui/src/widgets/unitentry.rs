@@ -63,7 +63,7 @@ pub fn unit_entry(
                     .range(config.min..=config.max)
                     .speed(config.step)
                     .fixed_decimals(config.digits),
-            ) | choice::combo(ui, id_salt, unit)
+            ) | choice::combo_width(ui, id_salt, unit, 58.0)
         })
         .inner;
     if edited != shown {

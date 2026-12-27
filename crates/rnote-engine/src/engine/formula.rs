@@ -34,6 +34,7 @@ impl Engine {
         formula: &SelectedFormula,
         latex: &str,
     ) -> anyhow::Result<WidgetFlags> {
+        anyhow::ensure!(self.store.can_edit(formula.key), "the formula is gone");
         let Some(Stroke::VectorImage(image)) = self.store.get_stroke_mut(formula.key) else {
             anyhow::bail!("the formula is gone");
         };

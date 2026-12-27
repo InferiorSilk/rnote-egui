@@ -20,6 +20,8 @@ pub struct ColorPicker {
     pub active_setter: Option<usize>,
     pub active_pad: Pad,
     pub vertical: bool,
+    /// Set when a color is to be picked from the canvas.
+    pub pick_from_canvas: bool,
 }
 
 impl Default for ColorPicker {
@@ -29,6 +31,7 @@ impl Default for ColorPicker {
             active_setter: None,
             active_pad: Pad::default(),
             vertical: true,
+            pick_from_canvas: false,
         }
     }
 }
@@ -78,6 +81,8 @@ impl ColorPicker {
             }
             ui.separator();
             changed |= self.custom_color_button(ui, stroke, fill);
+            let tooltip = tr("Pick a Color from the Canvas (Ctrl+Shift+C)");
+            self.pick_from_canvas |= icons::button(ui, "color-picker-symbolic", &tooltip).clicked();
         })
         .response;
         if changed {
@@ -120,6 +125,12 @@ impl ColorPicker {
         let response = swatch(ui, color, Self::SETTER_SIZE, self.active_setter == Some(i))
             .on_hover_text(color_label(color));
         response.clicked() && self.select_setter(i, stroke, fill)
+    }
+
+    /// Assigns a color that is not one of the setters to the active pad.
+    pub fn set_color(&mut self, color: Color32, stroke: &mut Color32, fill: &mut Color32) {
+        *self.active_color(stroke, fill) = color;
+        self.sync_active_swatch(*stroke, *fill);
     }
 
     /// Assigns the color of setter `i` to the active pad. Returns whether `i` is a setter.

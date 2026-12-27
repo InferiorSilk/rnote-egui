@@ -13,6 +13,8 @@
 //! asks which text to ask for next, given how often each character was written and the texts not to
 //! ask for again, as `{"text":"..","progress":0.4}`. A `"target"` sets how often each character is to be
 //! written. The text is empty once enough was written.
+//!
+//! Without a program, Rnote runs [`crate::inktex`] in its place.
 
 use crate::document::DocumentId;
 use crate::models::{self, ModelId, Status};
@@ -111,7 +113,13 @@ struct RecognizerProcess {
 
 impl RecognizerProcess {
     fn start(program: &Path, device: Device) -> anyhow::Result<Self> {
-        let mut command = Command::new(program);
+        let mut command = if program.as_os_str().is_empty() {
+            let mut command = Command::new(std::env::current_exe()?);
+            command.arg(crate::inktex::ARGUMENT);
+            command
+        } else {
+            Command::new(program)
+        };
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.env("RNOTE_DEVICE", device.name());
         if let Some(models) = crate::models::root() {
@@ -125,7 +133,7 @@ impl RecognizerProcess {
         }
         let mut child = command
             .spawn()
-            .with_context(|| format!("starting {}", program.display()))?;
+            .with_context(|| format!("starting the recognizer {}", program.display()))?;
         let input = child.stdin.take().context("no input pipe")?;
         let output = BufReader::new(child.stdout.take().context("no output pipe")?);
         Ok(Self {

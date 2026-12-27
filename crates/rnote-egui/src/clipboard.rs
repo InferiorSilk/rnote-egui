@@ -6,6 +6,8 @@
 
 use crate::engine_document::EngineDocument;
 use anyhow::Context as _;
+use eframe::egui;
+use futures::channel::oneshot;
 use futures::executor::block_on;
 use parry2d_f64::math::Vector2;
 use rnote_engine::engine::StrokeContent;
@@ -14,14 +16,24 @@ use rnote_engine::strokes::{Resize, Stroke};
 use rnote_engine::{Engine, Svg, WidgetFlags};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Clipboard content as `(data, MIME type)` pairs, as the engine produces it.
 type MimeContent = Vec<(Vec<u8>, String)>;
+type FetchedContent = anyhow::Result<(MimeContent, WidgetFlags)>;
 
 #[derive(Default)]
 pub struct Clipboard {
     system: Option<arboard::Clipboard>,
     copied_strokes: Option<CopiedStrokes>,
+    /// The content of the last copy while it is generated in the background.
+    pending: Option<oneshot::Receiver<FetchedContent>>,
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        self.finish_copy();
+    }
 }
 
 struct CopiedStrokes {
@@ -41,13 +53,44 @@ enum Paste {
 }
 
 impl Clipboard {
-    pub fn copy(&mut self, document: &mut EngineDocument) -> anyhow::Result<()> {
-        let (content, widget_flags) = block_on(document.engine().fetch_clipboard_content())??;
-        document.handle_widget_flags(widget_flags);
-        self.offer(content)
+    pub fn copy(&mut self, document: &EngineDocument, ctx: &egui::Context) {
+        self.pending = Some(document.engine().fetch_clipboard_content());
+        self.poll(ctx);
+    }
+
+    /// Offers the copied content to the system as soon as it is generated.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(30);
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        match pending.try_recv() {
+            Ok(None) => ctx.request_repaint_after(POLL_INTERVAL),
+            Ok(Some(fetched)) => {
+                self.pending = None;
+                self.offer_fetched(fetched);
+            }
+            Err(oneshot::Canceled) => {
+                self.pending = None;
+                tracing::error!("Generating the copied content was canceled");
+            }
+        }
+    }
+
+    fn finish_copy(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.offer_fetched(block_on(pending).unwrap_or_else(|e| Err(e.into())));
+        }
+    }
+
+    fn offer_fetched(&mut self, fetched: FetchedContent) {
+        if let Err(e) = fetched.and_then(|(content, _)| self.offer(content)) {
+            tracing::error!("Copying failed: {e:#}");
+        }
     }
 
     pub fn cut(&mut self, document: &mut EngineDocument) -> anyhow::Result<()> {
+        self.finish_copy();
         let (content, widget_flags) = block_on(document.engine_mut().cut_clipboard_content())??;
         document.handle_widget_flags(widget_flags);
         self.offer(content)
@@ -61,6 +104,7 @@ impl Clipboard {
         target_pos: Option<Vector2>,
         respect_borders: bool,
     ) -> anyhow::Result<Vec<PathBuf>> {
+        self.finish_copy();
         let Some(paste) = self.read()? else {
             return Ok(Vec::new());
         };

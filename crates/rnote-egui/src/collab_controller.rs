@@ -20,7 +20,7 @@ use rnote_compose::penpath::{Element, Segment};
 use rnote_compose::shapes::Shapeable;
 use rnote_engine::document::DocumentConfig;
 use rnote_engine::store::chrono_comp::StrokeLayer;
-use rnote_engine::store::{StrokeChange, StrokeKey, TransformKind};
+use rnote_engine::store::{DrawingLayer, LayerId, Layers, StrokeChange, StrokeKey, TransformKind};
 use rnote_engine::strokes::{Content, Stroke};
 use rnote_engine::{Engine, WidgetFlags};
 
@@ -81,6 +81,10 @@ pub struct CollabController {
     key_to_collab: HashMap<StrokeKey, CollabStrokeId>,
     collab_to_key: HashMap<CollabStrokeId, StrokeKey>,
     tracked_doc_meta_hash: u64,
+    /// Whether the layers were ever sent or received. Until then, there is only the default one.
+    shares_layers: bool,
+    /// Strokes whose layer was lost by a peer without layers, to be sent again.
+    misplaced: Vec<StrokeKey>,
     remote_stroke_bytes: HashMap<CollabStrokeId, usize>,
     remote_total_bytes: usize,
     warned_invalid: bool,
@@ -106,6 +110,8 @@ impl Default for CollabController {
             key_to_collab: HashMap::new(),
             collab_to_key: HashMap::new(),
             tracked_doc_meta_hash: 0,
+            shares_layers: false,
+            misplaced: Vec::new(),
             remote_stroke_bytes: HashMap::new(),
             remote_total_bytes: 0,
             warned_invalid: false,
@@ -283,7 +289,7 @@ impl CollabController {
         for key in engine.collab_stroke_keys() {
             if let Some(stroke) = engine.collab_get_stroke(key) {
                 let payload = serde_json::to_vec(stroke).expect("strokes serialize to JSON");
-                let layer = encode_layer(stroke.extract_default_layer());
+                let layer = encode_place(engine, key, 0);
                 let op = doc_state.local_insert(payload, layer);
                 if let CollabOp::Insert { id, .. } = op {
                     self.key_to_collab.insert(key, id);
@@ -291,8 +297,9 @@ impl CollabController {
                 }
             }
         }
-        let meta = serde_json::to_vec(&engine.document.config)
-            .expect("the document config serializes to JSON");
+        self.shares_layers = false;
+        self.misplaced.clear();
+        let meta = self.doc_meta(engine);
         self.tracked_doc_meta_hash = fnv_hash(&meta);
         let _ = doc_state.local_update_doc_meta(meta);
 
@@ -625,6 +632,8 @@ impl CollabController {
         self.collab_to_key.clear();
         self.remote_stroke_bytes.clear();
         self.remote_total_bytes = 0;
+        self.shares_layers = false;
+        self.misplaced.clear();
 
         let mut records: Vec<_> = snapshot.strokes.values().filter(|r| !r.deleted).collect();
         records.sort_by_key(|r| r.created_hlc);
@@ -638,23 +647,59 @@ impl CollabController {
                 );
                 let layer = Some(decode_layer(rec.layer));
                 let key = engine.collab_insert_stroke(stroke, layer);
+                self.place_stroke(engine, key, rec.layer);
                 self.key_to_collab.insert(key, rec.id);
                 self.collab_to_key.insert(rec.id, key);
             }
         }
 
         if let Some(meta) = &snapshot.doc_meta {
-            if let Ok(cfg) = DocumentConfig::from_remote_payload(&meta.payload) {
-                self.tracked_doc_meta_hash = fnv_hash(&meta.payload);
-                engine.document.config = cfg;
-                flags |= engine.background_rendering_regenerate();
-            }
+            flags |= self.apply_doc_meta(engine, &meta.payload);
         }
 
         engine.collab_regenerate_viewport();
         flags.redraw = true;
         flags.store_modified = true;
         flags
+    }
+
+    /// The document settings and layers. Peers without layers ignore those.
+    fn doc_meta(&mut self, engine: &Engine) -> Vec<u8> {
+        self.shares_layers |= !engine.layers().is_default();
+        doc_meta(engine, self.shares_layers)
+    }
+
+    fn apply_doc_meta(&mut self, engine: &mut Engine, payload: &[u8]) -> WidgetFlags {
+        let Ok(config) = DocumentConfig::from_remote_payload(payload) else {
+            return WidgetFlags::default();
+        };
+        engine.document.config = config;
+        let mut flags = engine.background_rendering_regenerate();
+        if let Some(layers) = remote_layers(payload) {
+            self.shares_layers = true;
+            flags |= engine.collab_set_layers(layers);
+        }
+        // Not that of the payload, which may be without layers and would then be sent back and forth.
+        self.tracked_doc_meta_hash = fnv_hash(&self.doc_meta(engine));
+        flags
+    }
+
+    /// Puts a remote stroke on its layer. A layer that is not in the list yet follows separately.
+    fn place_stroke(&mut self, engine: &mut Engine, key: StrokeKey, code: i32) {
+        let Some((kind, id)) = decode_place(code) else {
+            // Peers without layers can't tell that the stroke was on one.
+            if encode_place(engine, key, code) != encode_layer(decode_layer(code)) {
+                self.misplaced.push(key);
+            }
+            return;
+        };
+        let adds_layer = engine.layers().index(id).is_none();
+        let is_in_sync =
+            adds_layer && self.tracked_doc_meta_hash == fnv_hash(&self.doc_meta(engine));
+        engine.collab_place_stroke(key, kind, id);
+        if is_in_sync {
+            self.tracked_doc_meta_hash = fnv_hash(&self.doc_meta(engine));
+        }
     }
 
     fn apply_remote_outcomes(
@@ -713,6 +758,7 @@ impl CollabController {
                                 k
                             }
                         };
+                        self.place_stroke(engine, key, layer);
                         touched_keys.push(key);
                     }
                 }
@@ -733,6 +779,7 @@ impl CollabController {
                         {
                             Some(key) => {
                                 let moved = engine.collab_replace_stroke(key, stroke);
+                                self.place_stroke(engine, key, layer);
                                 if moved {
                                     flags.redraw = true;
                                     flags.store_modified = true;
@@ -745,6 +792,7 @@ impl CollabController {
                                     engine.collab_insert_stroke(stroke, Some(decode_layer(layer)));
                                 self.key_to_collab.insert(k, id);
                                 self.collab_to_key.insert(id, k);
+                                self.place_stroke(engine, k, layer);
                                 touched_keys.push(k);
                             }
                         }
@@ -762,11 +810,7 @@ impl CollabController {
                     }
                 }
                 ApplyOutcome::UpdateDocMeta { payload } => {
-                    if let Ok(cfg) = DocumentConfig::from_remote_payload(&payload) {
-                        self.tracked_doc_meta_hash = fnv_hash(&payload);
-                        engine.document.config = cfg;
-                        flags |= engine.background_rendering_regenerate();
-                    }
+                    flags |= self.apply_doc_meta(engine, &payload);
                 }
                 ApplyOutcome::EphemeralInsert {
                     id,
@@ -819,11 +863,7 @@ impl CollabController {
         let mut ids = Vec::new();
         for op in ops {
             if let CollabOp::UpdateDocMeta { payload, .. } = op {
-                if let Ok(cfg) = DocumentConfig::from_remote_payload(payload) {
-                    self.tracked_doc_meta_hash = fnv_hash(payload);
-                    engine.document.config = cfg;
-                    flags |= engine.background_rendering_regenerate();
-                }
+                flags |= self.apply_doc_meta(engine, payload);
             } else if let Some(id) = op.stroke_id().filter(|id| seen.insert(*id)) {
                 ids.push(id);
             }
@@ -872,6 +912,7 @@ impl CollabController {
             match existing {
                 Some(key) => {
                     let moved = engine.collab_replace_stroke(key, stroke);
+                    self.place_stroke(engine, key, layer);
                     if moved {
                         flags.redraw = true;
                         flags.store_modified = true;
@@ -883,6 +924,7 @@ impl CollabController {
                     let key = engine.collab_insert_stroke(stroke, Some(decode_layer(layer)));
                     self.key_to_collab.insert(key, id);
                     self.collab_to_key.insert(id, key);
+                    self.place_stroke(engine, key, layer);
                     touched_keys.push(key);
                 }
             }
@@ -932,7 +974,7 @@ impl CollabController {
                         continue;
                     };
                     let payload = serde_json::to_vec(stroke).expect("strokes serialize to JSON");
-                    let layer = encode_layer(stroke.extract_default_layer());
+                    let layer = encode_place(engine, key, 0);
                     let op = session.with_doc_state(|s| s.local_insert(payload, layer));
                     if let CollabOp::Insert { id, .. } = &op {
                         self.key_to_collab.insert(key, *id);
@@ -952,7 +994,7 @@ impl CollabController {
                         continue;
                     };
                     let payload = serde_json::to_vec(stroke).expect("strokes serialize to JSON");
-                    let layer = encode_layer(stroke.extract_default_layer());
+                    let layer = encode_place(engine, key, 0);
                     if let Some(&cid) = self.key_to_collab.get(&key) {
                         let op = session.with_doc_state(|s| s.local_restore(cid, payload, layer));
                         ops.push(op);
@@ -1042,6 +1084,11 @@ impl CollabController {
 
         flush_translates(&mut pending_translates, &mut translate_order, &mut ops);
 
+        for key in std::mem::take(&mut self.misplaced) {
+            if edited_set.insert(key) {
+                edited_keys.push(key);
+            }
+        }
         for key in edited_keys {
             let Some(&cid) = self.key_to_collab.get(&key) else {
                 continue;
@@ -1049,12 +1096,12 @@ impl CollabController {
             let Some(stroke) = engine.collab_get_stroke(key) else {
                 continue;
             };
-            let layer = encode_layer(stroke.extract_default_layer());
             let op = session.with_doc_state(|s| {
                 let Some(rec) = s.get_stroke(&cid) else {
                     return None;
                 };
                 let (base_payload, base_layer) = rec.data();
+                let layer = encode_place(engine, key, base_layer);
                 let mut normalized = stroke.clone();
                 let [tx, ty] = rec.total_translation();
                 if tx != 0.0 || ty != 0.0 {
@@ -1088,8 +1135,8 @@ impl CollabController {
             }
         }
 
-        let meta = serde_json::to_vec(&engine.document.config)
-            .expect("the document config serializes to JSON");
+        self.shares_layers |= !engine.layers().is_default();
+        let meta = doc_meta(engine, self.shares_layers);
         let hash = fnv_hash(&meta);
         if hash != self.tracked_doc_meta_hash {
             self.tracked_doc_meta_hash = hash;
@@ -1457,6 +1504,65 @@ fn decode_layer(code: i32) -> StrokeLayer {
     }
 }
 
+/// Layer codes below this contain the drawing layer. Peers without layers take them for ink.
+const PLACE_CODES_START: i32 = -4;
+
+/// Strokes on the base layer have the same code as without layers, unless they came from another.
+fn encode_place(engine: &Engine, key: StrokeKey, previous: i32) -> i32 {
+    let (kind, id) = engine.collab_stroke_place(key).unwrap_or_default();
+    let kind_code = match kind {
+        StrokeLayer::Document => return encode_layer(kind),
+        StrokeLayer::UserLayer(_) => 0,
+        StrokeLayer::Highlighter => 1,
+        StrokeLayer::Image => 2,
+    };
+    if id.is_base() && previous > PLACE_CODES_START {
+        return encode_layer(kind);
+    }
+    PLACE_CODES_START - (id.0 as i32 * 4 + kind_code)
+}
+
+fn decode_place(code: i32) -> Option<(StrokeLayer, LayerId)> {
+    let place = PLACE_CODES_START.checked_sub(code).filter(|&p| p >= 0)?;
+    let kind = match place % 4 {
+        1 => StrokeLayer::Highlighter,
+        2 => StrokeLayer::Image,
+        _ => StrokeLayer::UserLayer(0),
+    };
+    let id = LayerId(place as u32 / 4);
+    (id <= LayerId::MAX).then_some((kind, id))
+}
+
+fn doc_meta(engine: &Engine, with_layers: bool) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct DocMeta<'a> {
+        #[serde(flatten)]
+        config: &'a DocumentConfig,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        drawing_layers: Option<&'a Layers>,
+    }
+    serde_json::to_vec(&DocMeta {
+        config: &engine.document.config,
+        drawing_layers: with_layers.then(|| engine.layers()),
+    })
+    .expect("the document config serializes to JSON")
+}
+
+/// The layers in document settings whose size was already checked.
+fn remote_layers(payload: &[u8]) -> Option<Layers> {
+    #[derive(serde::Deserialize)]
+    struct DocMeta {
+        drawing_layers: Vec<DrawingLayer>,
+    }
+    let mut layers = serde_json::from_slice::<DocMeta>(payload)
+        .ok()?
+        .drawing_layers;
+    for layer in &mut layers {
+        layer.name = sanitize_peer_text(&layer.name, Layers::NAME_CHARS_MAX, "");
+    }
+    Layers::from_remote(layers).ok()
+}
+
 fn sane_coord(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_FOLLOW_COORD
 }
@@ -1717,6 +1823,88 @@ mod tests {
             decode_layer(i32::MAX),
             StrokeLayer::UserLayer(MAX_USER_LAYER)
         ));
+    }
+
+    fn insert_box(engine: &mut Engine) -> StrokeKey {
+        engine.diagram_insert_node(rnote_engine::diagram::DiagramNode::default())
+    }
+
+    fn add_layer(engine: &mut Engine, name: &str) -> LayerId {
+        let name = name.to_owned();
+        let _ = engine.apply_layer_action(rnote_engine::engine::LayerAction::Add { name });
+        engine.active_layer().id
+    }
+
+    #[test]
+    fn layers_reach_other_peers_in_any_order() {
+        let mut sender = Engine::default();
+        let base = insert_box(&mut sender);
+        let plain_meta = serde_json::to_vec(&sender.document.config).unwrap();
+        let mut c = CollabController::default();
+        assert_eq!(c.doc_meta(&sender), plain_meta);
+        assert_eq!(encode_place(&sender, base, 0), 0);
+
+        let top = add_layer(&mut sender, "top");
+        let sent = insert_box(&mut sender);
+        let code = encode_place(&sender, sent, 0);
+        assert!(matches!(decode_layer(code), StrokeLayer::UserLayer(0)));
+        let meta = c.doc_meta(&sender);
+        assert!(DocumentConfig::from_remote_payload(&meta).is_ok());
+
+        let mut receiver = Engine::default();
+        let mut c = CollabController::default();
+        c.tracked_doc_meta_hash = fnv_hash(&c.doc_meta(&receiver));
+        let stroke = sender.collab_get_stroke(sent).unwrap().clone();
+        let key = receiver.collab_insert_stroke(stroke, Some(decode_layer(code)));
+        c.place_stroke(&mut receiver, key, code);
+        assert_eq!(receiver.collab_stroke_place(key).unwrap().1, top);
+        // The unnamed layer must not replace the list that is still on its way.
+        let expected = fnv_hash(&c.doc_meta(&receiver));
+        assert_eq!(c.tracked_doc_meta_hash, expected);
+        let _ = c.apply_doc_meta(&mut receiver, &meta);
+        assert_eq!(receiver.layers(), sender.layers());
+        let expected = fnv_hash(&c.doc_meta(&receiver));
+        assert_eq!(c.tracked_doc_meta_hash, expected);
+
+        // A peer without layers changes the settings and edits the stroke.
+        let _ = c.apply_doc_meta(&mut receiver, &plain_meta);
+        assert_eq!(receiver.layers(), sender.layers());
+        c.place_stroke(&mut receiver, key, 0);
+        assert_eq!(receiver.collab_stroke_place(key).unwrap().1, top);
+        assert_eq!(c.misplaced, [key]);
+        assert_eq!(encode_place(&receiver, key, 0), code);
+    }
+
+    #[test]
+    fn back_on_the_base_layer_is_told_apart_from_no_layer() {
+        let mut engine = Engine::default();
+        let key = insert_box(&mut engine);
+        let previous = PLACE_CODES_START - 400;
+        let code = encode_place(&engine, key, previous);
+        assert_eq!(
+            decode_place(code),
+            Some((StrokeLayer::UserLayer(0), LayerId::BASE))
+        );
+    }
+
+    #[test]
+    fn invalid_remote_layers_are_refused() {
+        for code in [0, 7, -1, -2, -3, i32::MAX, i32::MIN] {
+            assert_eq!(decode_place(code), None, "{code}");
+        }
+        let layers =
+            |list: &str| remote_layers(format!("{{\"drawing_layers\":{list}}}").as_bytes());
+        assert_eq!(layers("[]"), None);
+        assert_eq!(layers("3"), None);
+        assert_eq!(layers("[{\"id\":1},{\"id\":1}]"), None);
+        assert_eq!(layers("[{\"id\":4294967295}]"), None);
+        assert_eq!(
+            layers(&format!("[{}{{\"id\":0}}]", "{\"id\":0},".repeat(500))),
+            None
+        );
+        let named = layers("[{\"id\":5,\"name\":\"a\\u202Eb\\nc\"}]").unwrap();
+        assert_eq!(named[0].name, "abc");
+        assert!(named[0].is_open());
     }
 }
 

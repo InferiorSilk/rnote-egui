@@ -38,7 +38,7 @@ pub(super) fn fit_arc(samples: &[Vector2]) -> Option<Spline> {
 }
 
 /// The least squares circle through the points, by the method of Kåsa.
-fn fit_circle(points: &[Vector2]) -> Option<(Vector2, f64)> {
+pub(super) fn fit_circle(points: &[Vector2]) -> Option<(Vector2, f64)> {
     let middle = mean(points);
     let (mut xx, mut xy, mut yy, mut right) = (0.0, 0.0, 0.0, Vector2::ZERO);
     for p in points {

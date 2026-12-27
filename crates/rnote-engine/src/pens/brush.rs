@@ -3,12 +3,13 @@ use super::PenBehaviour;
 use super::PenStyle;
 use super::brushgestures::{self, GestureTrack, Snapped};
 use super::pensconfig::brushconfig::BrushStyle;
-use crate::engine::{EngineView, EngineViewMut};
+use crate::engine::{EngineView, EngineViewMut, fill};
 use crate::store::StrokeKey;
 use crate::strokes::BrushStroke;
 use crate::strokes::Stroke;
 use crate::{DrawableOnDoc, WidgetFlags};
 use p2d::bounding_volume::{Aabb, BoundingVolume};
+use p2d::math::Vector2;
 use piet::RenderContext;
 use rnote_compose::Constraints;
 use rnote_compose::Style;
@@ -17,8 +18,10 @@ use rnote_compose::builders::{
     PenPathBuilderType, PenPathCurvedBuilder, PenPathModeledBuilder, PenPathSimpleBuilder,
 };
 use rnote_compose::eventresult::{EventPropagation, EventResult};
+use rnote_compose::ext::Vector2Ext;
 use rnote_compose::penevent::{PenEvent, PenProgress};
 use rnote_compose::penpath::{Element, Segment};
+use rnote_compose::style::PressureCurve;
 use std::time::Instant;
 
 #[derive(Debug)]
@@ -32,17 +35,22 @@ enum BrushState {
     },
     /// The stroke was turned into a shape, which is resized until the pen is lifted.
     Snapped(Snapped),
+    /// The area below the element is filled once the pen is lifted.
+    Filling(Element),
 }
 
 #[derive(Debug)]
 pub struct Brush {
     state: BrushState,
+    /// Where the pen is, on the paper or above it.
+    tip: Option<Element>,
 }
 
 impl Default for Brush {
     fn default() -> Self {
         Self {
             state: BrushState::Idle,
+            tip: None,
         }
     }
 }
@@ -72,7 +80,47 @@ impl PenBehaviour for Brush {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
 
+        match &event {
+            PenEvent::Down { element, .. } | PenEvent::Proximity { element, .. } => {
+                self.tip = Some(*element);
+            }
+            PenEvent::Up { .. } | PenEvent::Cancel => self.tip = None,
+            PenEvent::KeyPressed { .. } | PenEvent::Text { .. } => {}
+        }
+
         let event_result = match (&mut self.state, event) {
+            (BrushState::Idle, PenEvent::Down { element, .. })
+                if engine_view.config.pens_config.brush_config.fill =>
+            {
+                self.state = BrushState::Filling(element);
+                EventResult {
+                    handled: true,
+                    propagate: EventPropagation::Stop,
+                    progress: PenProgress::InProgress,
+                }
+            }
+            (BrushState::Filling(element), PenEvent::Up { .. }) => {
+                widget_flags |= fill::fill_at(engine_view, element.pos);
+                self.state = BrushState::Idle;
+                EventResult {
+                    handled: true,
+                    propagate: EventPropagation::Stop,
+                    progress: PenProgress::Finished,
+                }
+            }
+            (BrushState::Filling(_), PenEvent::Cancel | PenEvent::Proximity { .. }) => {
+                self.state = BrushState::Idle;
+                EventResult {
+                    handled: true,
+                    propagate: EventPropagation::Stop,
+                    progress: PenProgress::Finished,
+                }
+            }
+            (BrushState::Filling(_), _) => EventResult {
+                handled: true,
+                propagate: EventPropagation::Stop,
+                progress: PenProgress::InProgress,
+            },
             (BrushState::Idle, PenEvent::Down { element, .. }) => {
                 if !element.filter_by_bounds(
                     engine_view
@@ -313,12 +361,8 @@ impl PenBehaviour for Brush {
         else {
             return;
         };
-        if !engine_view
-            .config
-            .pens_config
-            .brush_config
-            .shape_recognition
-        {
+        let config = &engine_view.config.pens_config.brush_config;
+        if !config.shape_recognition || config.style.paint() != config.style {
             return;
         }
         if !track.hold_elapsed(Instant::now()) {
@@ -335,7 +379,7 @@ impl PenBehaviour for Brush {
 
 impl DrawableOnDoc for Brush {
     fn bounds_on_doc(&self, engine_view: &EngineView) -> Option<Aabb> {
-        match &self.state {
+        let stroke = match &self.state {
             BrushState::Drawing {
                 path_builder,
                 preview_style,
@@ -344,7 +388,15 @@ impl DrawableOnDoc for Brush {
                 path_builder.bounds(preview_style, engine_view.camera.zoom())
             }
             _ => None,
-        }
+        };
+        let footprint = self.footprint(engine_view).map(|(center, radius)| {
+            Aabb::from_half_extents(center, Vector2::splat(radius))
+                .loosened(2. / engine_view.camera.total_zoom())
+        });
+        stroke
+            .into_iter()
+            .chain(footprint)
+            .reduce(|a, b| a.merged(&b))
     }
 
     fn draw_on_doc(
@@ -355,7 +407,7 @@ impl DrawableOnDoc for Brush {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
         match &self.state {
-            BrushState::Idle | BrushState::Snapped(_) => {}
+            BrushState::Idle | BrushState::Filling(_) | BrushState::Snapped(_) => {}
             BrushState::Drawing {
                 path_builder,
                 preview_style,
@@ -368,6 +420,16 @@ impl DrawableOnDoc for Brush {
             }
         }
 
+        if let Some((center, radius)) = self.footprint(engine_view) {
+            super::draw_footprint(
+                cx,
+                engine_view,
+                center.to_kurbo_point(),
+                radius,
+                self.is_drawing(),
+            );
+        }
+
         cx.restore().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(())
     }
@@ -375,6 +437,27 @@ impl DrawableOnDoc for Brush {
 
 impl Brush {
     const INPUT_OVERSHOOT: f64 = 30.0;
+
+    fn is_drawing(&self) -> bool {
+        matches!(self.state, BrushState::Drawing { .. })
+    }
+
+    /// The center and radius of the brush, if its size is to be shown.
+    fn footprint(&self, engine_view: &EngineView) -> Option<(Vector2, f64)> {
+        let tip = self.tip?;
+        let config = &engine_view.config.pens_config.brush_config;
+        if config.fill || !config.shows_size() {
+            return None;
+        }
+        let (width, curve) = match config.style_for_current_options() {
+            Style::Smooth(options) => (options.stroke_width, options.pressure_curve),
+            Style::Textured(options) => (options.stroke_width, options.pressure_curve),
+            Style::Rough(options) => (options.stroke_width, PressureCurve::Const),
+        };
+        // Above the paper there is no pressure yet.
+        let pressure = if self.is_drawing() { tip.pressure } else { 1. };
+        Some((tip.pos, curve.apply(width, pressure) * 0.5))
+    }
 
     fn get_preview_style(engine_view: &EngineView) -> Style {
         engine_view

@@ -38,6 +38,7 @@ kurbo = { workspace = true }
 notify-debouncer-full = { workspace = true }
 numeric-sort = { workspace = true }
 open = { workspace = true }
+ort = { workspace = true }
 palette = { workspace = true }
 parry2d-f64 = { workspace = true }
 piet = { workspace = true }

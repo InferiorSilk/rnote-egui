@@ -21,6 +21,7 @@ use rnote_compose::EventResult;
 use rnote_compose::ext::{AabbExt, Vector2Ext};
 use rnote_compose::penevent::{PenEvent, PenProgress, PenState};
 use rnote_compose::penpath::Element;
+use rnote_compose::shapes::Shapeable;
 use rnote_compose::style::indicators;
 use rnote_compose::{Color, color};
 use std::time::Instant;
@@ -423,10 +424,22 @@ impl DrawableOnDoc for Selector {
                 ..
             } => {
                 // Draw the highlight for the selected strokes
-                for stroke in engine_view.store.get_strokes_ref(selection) {
-                    if let Err(e) = stroke.draw_highlight(cx, engine_view.camera.total_zoom()) {
-                        error!("Failed to draw stroke highlight, Err: {e:?}");
+                let strokes = engine_view.store.get_strokes_ref(selection);
+                let draw_highlights = |cx: &mut rnote_render::RenderCx, visible: Aabb| {
+                    // Highlights reach a bit beyond the bounds of their stroke
+                    let visible = visible.loosened(Self::HIGHLIGHT_MARGIN / total_zoom);
+                    for stroke in strokes.iter().filter(|s| s.bounds().intersects(&visible)) {
+                        if let Err(e) = stroke.draw_highlight(cx, total_zoom) {
+                            error!("Failed to draw stroke highlight, Err: {e:?}");
+                        }
                     }
+                };
+                if strokes.len() < Self::MIN_STROKES_FOR_BANDS {
+                    draw_highlights(cx, engine_view.camera.viewport());
+                } else {
+                    cx.draw_in_bands(|cx, visible| {
+                        draw_highlights(cx, Aabb::from_kurbo_rect(visible))
+                    });
                 }
 
                 Self::draw_selection_overlay(
@@ -469,6 +482,10 @@ impl Selector {
     const ROTATE_ANGLE_THRESHOLD: f64 = ((2.0 * std::f64::consts::PI) / 360.0) * 0.2;
     /// The outline stroke width when drawing a selection.
     const OUTLINE_STROKE_WIDTH: f64 = 2.0;
+    /// How far the highlight of a stroke reaches beyond its bounds, in surface units.
+    const HIGHLIGHT_MARGIN: f64 = 3.0;
+    /// Starting threads only pays off for larger selections.
+    const MIN_STROKES_FOR_BANDS: usize = 50;
     /// The dash pattern while selecting.
     const SELECTING_DASH_PATTERN: [f64; 2] = [12.0, 6.0];
     /// The radius of the circle when selecting in single mode.

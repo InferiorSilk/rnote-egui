@@ -1,11 +1,11 @@
-use kurbo::{Affine, Circle, Point, Rect};
+use kurbo::{Affine, Circle, Point, Rect, Shape};
 use piet::{
     Color, FontFamily, ImageFormat, InterpolationMode, RenderContext, StrokeStyle, Text,
     TextAttribute, TextLayout, TextLayoutBuilder,
 };
 use rnote_render::{
-    PdfPage, Pixels, parse_svg, rasterize_svg, rasterize_svg_tree_region, render_raster,
-    render_svg, svg_pages_to_pdf,
+    PdfPage, Pixels, SvgScene, parse_svg, rasterize_svg, render_raster, render_svg,
+    svg_pages_to_pdf,
 };
 
 fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
@@ -68,7 +68,9 @@ fn raster_svg_tree_region_crops_without_reparsing() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20" viewBox="0 0 30 20"><rect x="8" y="4" width="8" height="8" fill="red"/></svg>"#,
     )
     .unwrap();
-    let crop = rasterize_svg_tree_region(&tree, 1.0, 10.0, 5.0, 10.0, 10.0).unwrap();
+    let crop = SvgScene::new(tree)
+        .rasterize_region(1.0, 10.0, 5.0, 10.0, 10.0)
+        .unwrap();
 
     assert_eq!((crop.width, crop.height), (10, 10));
     assert_eq!(pixel(&crop, 0, 0), [255, 0, 0, 255]);
@@ -107,6 +109,7 @@ fn raster_svg_tree_region_clipped_layers_match_resvg() {
         80.0,
     ))
     .unwrap();
+    let scene = SvgScene::new(tree);
     let mut worst = 0;
     for (scale, x, y, w, h) in [
         (1.0, 0.0, 0.0, 100.0, 80.0),
@@ -115,12 +118,12 @@ fn raster_svg_tree_region_clipped_layers_match_resvg() {
         (16.0, 44.7, 25.2, 6.0, 5.0),
         (3.0, 0.0, 45.0, 100.0, 35.0),
     ] {
-        let crop = rasterize_svg_tree_region(&tree, scale, x, y, w, h).unwrap();
+        let crop = scene.rasterize_region(scale, x, y, w, h).unwrap();
         let mut reference = tiny_skia::Pixmap::new(crop.width, crop.height).unwrap();
         let s = scale as f32;
         let ts =
             tiny_skia::Transform::from_scale(s, s).post_translate(-x as f32 * s, -y as f32 * s);
-        resvg::render(&tree, ts, &mut reference.as_mut());
+        resvg::render(scene.tree(), ts, &mut reference.as_mut());
         for (a, b) in crop.data.iter().zip(reference.data()) {
             worst = worst.max(a.abs_diff(*b));
         }
@@ -128,7 +131,7 @@ fn raster_svg_tree_region_clipped_layers_match_resvg() {
     // One anti-aliasing step at most, from float rounding of the layer offset.
     assert!(worst <= 16, "worst channel difference {worst}");
 
-    let full = rasterize_svg_tree_region(&tree, 1.0, 0.0, 0.0, 100.0, 80.0).unwrap();
+    let full = scene.rasterize_region(1.0, 0.0, 0.0, 100.0, 80.0).unwrap();
     // Image inside its crop, and cut where the crop ends.
     assert_eq!(pixel(&full, 25, 15), [0, 128, 255, 255]);
     assert_eq!(pixel(&full, 15, 15), [255, 255, 255, 255]);
@@ -139,6 +142,51 @@ fn raster_svg_tree_region_clipped_layers_match_resvg() {
     assert_eq!(pixel(&full, 15, 65), [255, 255, 255, 255]);
     // A horizontal stroke has no fill bounds but must still be drawn.
     assert!(pixel(&full, 50, 50)[0] < 200);
+}
+
+/// Pages are painted in bands on several cores. Glyphs, lines and layers on their borders must stay whole.
+#[test]
+fn raster_svg_tree_region_bands_match_resvg() {
+    let uses: String = (0..60)
+        .map(|i| {
+            format!(
+                r##"<use href="#glyph" transform="matrix(0.03 0 0 -0.03 {} {})"/>"##,
+                i * 3,
+                70 + i * 9
+            )
+        })
+        .collect();
+    let scene = SvgScene::new(
+        parse_svg(&wrap_document(
+            &format!(
+                r##"<defs>
+                    <path id="glyph" d="M0 0L500 0Q700 900 500 2000L200 1000L0 2000z"/>
+                    <clipPath id="clip"><rect x="10" y="100" width="150" height="300"/></clipPath>
+                </defs>
+                <rect width="100%" height="100%" fill="white"/>
+                {uses}
+                <g transform="translate(20 5)" opacity="0.5">{uses}</g>
+                <g clip-path="url(#clip)">{uses}</g>
+                <path d="M0 256H200M100 0V600" stroke="red"/>
+                <path d="M0 384H200" stroke="blue" stroke-width="0.4"/>"##
+            ),
+            200.0,
+            600.0,
+        ))
+        .unwrap(),
+    );
+    let banded = scene.rasterize_region(1.0, 0.0, 0.0, 200.0, 600.0).unwrap();
+    let mut reference = tiny_skia::Pixmap::new(200, 600).unwrap();
+    resvg::render(
+        scene.tree(),
+        tiny_skia::Transform::identity(),
+        &mut reference.as_mut(),
+    );
+    let worst = std::iter::zip(&banded.data, reference.data())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    // Float rounding of the band offset can move an edge across one of the 4 sample rows of a pixel.
+    assert!(worst <= Some(64), "worst channel difference {worst:?}");
 }
 
 #[test]
@@ -503,4 +551,56 @@ fn emojis_use_the_color_font_of_the_system() {
         .filter(|p| p[0].abs_diff(p[2]) > 64)
         .count();
     assert!(colored > 100, "only {colored} colored pixels");
+}
+
+/// The largest difference and the share of different values between drawing in bands and at once.
+fn band_differences(shape: impl Fn(Circle) -> kurbo::BezPath + Sync) -> (u8, f64) {
+    let draw_shapes = |cx: &mut rnote_render::RenderCx, visible: Rect| {
+        for i in 0..120 {
+            let i = f64::from(i);
+            let path = shape(Circle::new((i * 1.7, (i * 7.3) % 200.), 5. + i % 23.));
+            if path.bounding_box().inflate(1., 1.).overlaps(visible) {
+                cx.stroke(path, &Color::rgba8(30, 90, 200, 96), 1.5);
+            }
+        }
+    };
+    let transform = Affine::translate((-13.4, 7.7)) * Affine::scale(1.37);
+    let render = |in_bands: bool| {
+        render_raster(260, 300, transform, |cx| {
+            if in_bands {
+                cx.draw_in_bands(draw_shapes);
+            } else {
+                draw_shapes(cx, Rect::new(-1e4, -1e4, 1e4, 1e4));
+            }
+            Ok(())
+        })
+        .unwrap()
+    };
+    let (banded, whole) = (render(true), render(false));
+    assert!(painted_count(&whole, Rect::new(0., 0., 260., 300.)) > 5000);
+    let differences = banded.data.iter().zip(&whole.data);
+    let differences = differences.map(|(a, b)| a.abs_diff(*b));
+    let different = differences.clone().filter(|d| *d > 0).count();
+    (
+        differences.max().unwrap(),
+        different as f64 / whole.data.len() as f64,
+    )
+}
+
+#[test]
+fn drawing_in_bands_looks_like_drawing_at_once() {
+    let (max, share) = band_differences(|circle| {
+        let corner =
+            |k: i32| circle.center + kurbo::Vec2::from_angle(f64::from(k) * 0.25) * circle.radius;
+        let mut polygon = kurbo::BezPath::new();
+        polygon.move_to(corner(0));
+        (1..24).for_each(|k| polygon.line_to(corner(k)));
+        polygon.close_path();
+        polygon
+    });
+    assert!(max <= 8 && share < 0.001, "straight: {max}, {share}");
+
+    // tiny-skia cuts curves at the edge of the buffer, which moves a few antialiasing samples.
+    let (max, share) = band_differences(|circle| circle.to_path(0.01));
+    assert!(max <= 24 && share < 0.025, "curved: {max}, {share}");
 }

@@ -8,10 +8,17 @@ use crate::strokes::Content;
 use crate::strokes::content::GeneratedContentImages;
 use kurbo::Affine;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
+use p2d::math::Vector2;
 use rnote_compose::ext::AabbExt;
+use rnote_compose::penpath::PenPath;
 use rnote_compose::shapes::Shapeable;
+use rnote_compose::style::Style;
+use rnote_compose::style::textured::{Medium, MediumPainter, TexturedOptions};
 use rnote_compose::{Color, color};
 use rnote_frame::{Blend, Frame, Texture};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::error;
 
 /// The tolerance where check between scale-factors are considered "equal".
@@ -35,6 +42,15 @@ impl Default for RenderCompState {
     fn default() -> Self {
         Self::Dirty
     }
+}
+
+/// Paints a textured stroke while it is being drawn, so that only its new end costs time.
+#[derive(Debug, Clone)]
+struct LivePainter {
+    painter: MediumPainter,
+    image_scale: f64,
+    /// The position of every tile in the images of the render component.
+    tiles: HashMap<(i32, i32), usize>,
 }
 
 /// A rendered image of a stroke together with its texture for the frontend.
@@ -64,6 +80,9 @@ pub struct RenderComponent {
     pub(super) images: Vec<RenderedImage>,
     /// Translucent samples must be filled together until the final texture arrives.
     live_ink: bool,
+    live_painter: Option<Box<LivePainter>>,
+    /// Dropped once the result of the running render task isn't wanted anymore.
+    running_task: Option<Arc<()>>,
     /// Identifies the newest render task, so results of superseded tasks are discarded.
     pub(super) generation: u64,
 }
@@ -93,6 +112,7 @@ impl RenderComponent {
                 }
                 self.images = images;
                 self.live_ink = false;
+                self.live_painter = None;
                 self.state = state;
             }
             Err(e) => {
@@ -112,10 +132,96 @@ impl RenderComponent {
         }
     }
 
+    fn paint_last_segments(
+        &mut self,
+        path: &PenPath,
+        options: &TexturedOptions,
+        n_last_segments: usize,
+        image_scale: f64,
+    ) -> anyhow::Result<()> {
+        let reusable = self
+            .live_painter
+            .take()
+            .filter(|live| live.image_scale == image_scale);
+        let first_new = path.segments.len().saturating_sub(n_last_segments);
+        let (mut live, new_segments) = match reusable {
+            Some(live) => (live, &path.segments[first_new..]),
+            None => {
+                self.images.clear();
+                let painter =
+                    MediumPainter::new(path.start, options, Vector2::ZERO, image_scale, None);
+                let live = LivePainter {
+                    painter,
+                    image_scale,
+                    tiles: HashMap::new(),
+                };
+                (Box::new(live), &path.segments[..])
+            }
+        };
+        live.painter.append(new_segments);
+        for (tile, painted) in live.painter.take_changed() {
+            let image = Image::from(painted);
+            let rendered = RenderedImage {
+                texture: image.to_texture()?,
+                image,
+            };
+            match live.tiles.get(&tile) {
+                Some(&i) => self.images[i] = rendered,
+                None => {
+                    live.tiles.insert(tile, self.images.len());
+                    self.images.push(rendered);
+                }
+            }
+        }
+        self.live_painter = Some(live);
+        Ok(())
+    }
+
+    fn set_dirty(&mut self) {
+        self.state = RenderCompState::Dirty;
+        self.running_task = None;
+    }
+
+    /// Marks the component as busy. The returned task renders the stroke, unless the result became
+    /// useless before it was started.
+    fn start_task(
+        &mut self,
+        tasks_tx: EngineTaskSender,
+        key: StrokeKey,
+        stroke: Arc<Stroke>,
+        viewport: Aabb,
+        image_scale: f64,
+    ) -> impl FnOnce() + Send + use<> {
+        self.state = RenderCompState::BusyRenderingInTask;
+        self.generation += 1;
+        let generation = self.generation;
+        let running = Arc::new(());
+        let wanted = Arc::downgrade(&running);
+        self.running_task = Some(running);
+
+        move || {
+            if wanted.strong_count() == 0 {
+                return;
+            }
+            match stroke.gen_images(viewport, image_scale) {
+                Ok(images) => tasks_tx.send(EngineTask::UpdateStrokeWithImages {
+                    key,
+                    images,
+                    image_scale,
+                    generation,
+                }),
+                Err(e) => {
+                    error!("Generating images for stroke with key {key:?} failed, Err: {e:?}");
+                }
+            }
+        }
+    }
+
     fn clear(&mut self) {
         self.live_ink = false;
+        self.live_painter = None;
         self.images.clear();
-        self.state = RenderCompState::Dirty;
+        self.set_dirty();
     }
 }
 
@@ -158,7 +264,7 @@ impl StrokeStore {
 
     pub(crate) fn set_rendering_dirty(&mut self, key: StrokeKey) {
         if let Some(render_comp) = self.render_components.get_mut(key) {
-            render_comp.state = RenderCompState::Dirty;
+            render_comp.set_dirty();
         }
     }
 
@@ -225,33 +331,15 @@ impl StrokeStore {
                 return;
             }
 
-            let stroke = stroke.clone();
             let viewport_extended =
                 viewport.extend_by(viewport.extents() * VIEWPORT_EXTENTS_MARGIN_FACTOR);
-
-            // indicates that a task is now started rendering the stroke
-            render_comp.state = RenderCompState::BusyRenderingInTask;
-            render_comp.generation += 1;
-            let generation = render_comp.generation;
-
-            // Spawn a new thread for image rendering
-            rayon::spawn(
-                move || match stroke.gen_images(viewport_extended, image_scale) {
-                    Ok(images) => {
-                        tasks_tx.send(EngineTask::UpdateStrokeWithImages {
-                            key,
-                            images,
-                            image_scale,
-                            generation,
-                        });
-                    }
-                    Err(e) => {
-                        error!(
-                            "Generating images of stroke failed while regenerating stroke rendering, stroke key {key:?} , Err: {e:?}"
-                        );
-                    }
-                },
-            );
+            rayon::spawn(render_comp.start_task(
+                tasks_tx,
+                key,
+                stroke.clone(),
+                viewport_extended,
+                image_scale,
+            ));
         }
     }
 
@@ -287,14 +375,26 @@ impl StrokeStore {
         let mut ahead = margin;
         ahead.y = ahead.y.max(viewport.extents().y.min(1536. / image_scale));
         let prefetch = viewport.extend_by(ahead);
+        let lead = self.scroll_lead(viewport, Instant::now());
+        let prefetch = prefetch.merged(&prefetch.translated(lead));
+        let mut tasks = vec![];
         for (key, render_comp) in self.render_components.iter_mut() {
+            let Some(stroke_bounds) = self.key_tree.bounds(key) else {
+                continue;
+            };
+            // Contains the smaller region of strokes that aren't full pages
+            if !prefetch.intersects(&stroke_bounds) {
+                render_comp.clear();
+                continue;
+            }
             if let Some(stroke) = self.stroke_components.get(key) {
-                let stroke_bounds = stroke.bounds();
-                let pdf = matches!(stroke.as_ref(), Stroke::VectorImage(_))
-                    && self
-                        .chrono_components
-                        .get(key)
-                        .is_some_and(|c| c.layer == super::chrono_comp::StrokeLayer::Document);
+                let pdf = matches!(
+                    stroke.as_ref(),
+                    Stroke::VectorImage(_) | Stroke::BitmapImage(_)
+                ) && self
+                    .chrono_components
+                    .get(key)
+                    .is_some_and(|c| c.layer == super::chrono_comp::StrokeLayer::Document);
                 let full_page = pdf && {
                     let pixels = (stroke_bounds.extents() * image_scale).ceil();
                     pixels.max_element() <= 4096. && pixels.element_product() <= 4_194_304.
@@ -335,31 +435,68 @@ impl StrokeStore {
                     }
                 }
 
-                // indicates that a task has now started to render the stroke
-                render_comp.state = RenderCompState::BusyRenderingInTask;
-                render_comp.generation += 1;
-                let generation = render_comp.generation;
-                let stroke = stroke.clone();
-                let tasks_tx = tasks_tx.clone();
-
-                // Spawn a new thread for image rendering
-                rayon::spawn(
-                    move || match stroke.gen_images(viewport_extended, image_scale) {
-                        Ok(images) => {
-                            tasks_tx.send(EngineTask::UpdateStrokeWithImages {
-                                key,
-                                images,
-                                image_scale,
-                                generation,
-                            });
-                        }
-                        Err(e) => {
-                            error!(
-                                "Generating stroke images failed stroke while regenerating rendering in viewport `{viewport:?}`, stroke key: {key:?}, Err: {e:?}"
-                            );
-                        }
-                    },
+                let gap = (stroke_bounds.mins - viewport.maxs)
+                    .max(viewport.mins - stroke_bounds.maxs)
+                    .max(Vector2::ZERO);
+                let task = render_comp.start_task(
+                    tasks_tx.clone(),
+                    key,
+                    stroke.clone(),
+                    viewport_extended,
+                    image_scale,
                 );
+                tasks.push((gap.length(), task));
+            }
+        }
+        if tasks.is_empty() {
+            return;
+        }
+        tasks.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        // Waking a thread takes time, so the UI thread does it once for all of the strokes.
+        rayon::spawn(move || {
+            for (_, task) in tasks {
+                rayon::spawn_fifo(task);
+            }
+        });
+    }
+
+    /// How far the view will have moved by the time a page that is started now is rendered.
+    fn scroll_lead(&mut self, viewport: Aabb, now: Instant) -> Vector2 {
+        const RENDER_TIME: f64 = 0.25;
+        const MAX_VIEWPORTS: f64 = 6.;
+        const SCROLL_PAUSE: Duration = Duration::from_millis(250);
+
+        let Some((at, last)) = self.last_viewport.replace((now, viewport)) else {
+            return Vector2::ZERO;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        let resized = (last.extents() - viewport.extents()).abs().max_element() > 1e-3;
+        if resized || elapsed > SCROLL_PAUSE || elapsed.is_zero() {
+            return Vector2::ZERO;
+        }
+        let max = viewport.extents() * MAX_VIEWPORTS;
+        ((viewport.mins - last.mins) * (RENDER_TIME / elapsed.as_secs_f64())).clamp(-max, max)
+    }
+
+    /// Takes what an eraser covers between two positions out of the images, until they are
+    /// painted anew.
+    pub(crate) fn erase_from_images(
+        &mut self,
+        key: StrokeKey,
+        from: Vector2,
+        to: Vector2,
+        radius: f64,
+    ) {
+        let Some(render_comp) = self.render_components.get_mut(key) else {
+            return;
+        };
+        for rendered in &mut render_comp.images {
+            if !rendered.image.erase(from, to, radius) {
+                continue;
+            }
+            match rendered.image.to_texture() {
+                Ok(texture) => rendered.texture = texture,
+                Err(e) => error!("Erasing from the image of a stroke failed, Err: {e:?}"),
             }
         }
     }
@@ -387,6 +524,25 @@ impl StrokeStore {
         {
             match stroke.as_ref() {
                 Stroke::BrushStroke(brushstroke) => {
+                    if let Style::Textured(options) = &brushstroke.style
+                        && options.medium == Medium::Watercolor
+                    {
+                        return;
+                    }
+                    if let Style::Textured(options) = &brushstroke.style
+                        && options.medium != Medium::Dots
+                    {
+                        if let Err(e) = render_comp.paint_last_segments(
+                            &brushstroke.path,
+                            options,
+                            n_last_segments,
+                            image_scale,
+                        ) {
+                            render_comp.state = RenderCompState::Dirty;
+                            error!("Painting the last segments failed, Err: {e:?}");
+                        }
+                        return;
+                    }
                     // Individual round caps overlap along the stroke. Alpha compositing
                     // these small images makes every join darker while the pen is down.
                     if crate::strokes::BrushStroke::needs_single_fill(&brushstroke.style) {
@@ -413,7 +569,8 @@ impl StrokeStore {
                 | Stroke::VectorImage(_)
                 | Stroke::BitmapImage(_)
                 | Stroke::DiagramNode(_)
-                | Stroke::DiagramConnector(_) => {
+                | Stroke::DiagramConnector(_)
+                | Stroke::FillStroke(_) => {
                     self.regenerate_rendering_for_stroke_threaded(
                         tasks_tx,
                         key,
@@ -540,7 +697,9 @@ impl StrokeStore {
     ) {
         use crate::engine::visual_debug::{self, push_pos};
 
-        for key in self.keys_sorted_chrono() {
+        let mut keys = self.keys_unordered();
+        self.sort_keys_chrono(&mut keys);
+        for key in keys {
             if let Some(stroke) = self.stroke_components.get(key)
                 && let Some(trash_comp) = self.trash_components.get(key)
             {
@@ -614,5 +773,60 @@ impl StrokeStore {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use crate::strokes::BrushStroke;
+    use futures::FutureExt;
+    use rnote_compose::penpath::Element;
+
+    #[test]
+    fn a_task_whose_result_is_not_wanted_anymore_renders_nothing() {
+        let mut engine = Engine::default();
+        let mut tasks = engine.take_engine_tasks_rx().unwrap();
+        let path = PenPath::try_from_elements(
+            [Vector2::ZERO, Vector2::splat(20.)].map(|pos| Element::new(pos, 0.5)),
+        )
+        .unwrap();
+        let stroke = Stroke::BrushStroke(BrushStroke::from_penpath(path, Style::default()));
+        let key = engine.store.insert_stroke(stroke, None);
+        let stroke = engine.store.get_stroke_arc(key).unwrap();
+        let viewport = Aabb::new(Vector2::ZERO, Vector2::splat(100.));
+        let mut component = RenderComponent::default();
+        let mut start = |component: &mut RenderComponent| {
+            component.start_task(engine.engine_tasks_tx(), key, stroke.clone(), viewport, 1.)
+        };
+
+        let superseded = start(&mut component);
+        let cleared = start(&mut component);
+        superseded();
+        component.clear();
+        cleared();
+        assert!(tasks.recv().now_or_never().is_none());
+
+        start(&mut component)();
+        let task = tasks.recv().now_or_never().flatten();
+        assert!(matches!(
+            task,
+            Some(EngineTask::UpdateStrokeWithImages { generation: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn pages_are_rendered_ahead_only_while_scrolling() {
+        let mut store = StrokeStore::default();
+        let at = |y: f64| Aabb::new(Vector2::new(0., y), Vector2::new(800., y + 600.));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        assert_eq!(store.scroll_lead(at(0.), time(0)), Vector2::ZERO);
+        let lead = store.scroll_lead(at(200.), time(50));
+        assert!((lead - Vector2::new(0., 1000.)).length() < 1e-6);
+        // Backwards, and not further than some screens
+        assert_eq!(store.scroll_lead(at(-9000.), time(100)).y, -3600.);
+        assert_eq!(store.scroll_lead(at(0.), time(2000)), Vector2::ZERO);
     }
 }

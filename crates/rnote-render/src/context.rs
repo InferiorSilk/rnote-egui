@@ -43,6 +43,11 @@ pub(crate) trait Backend {
         false
     }
     fn draw_text_run(&mut self, _run: &TextRun, _transform: Affine) {}
+    /// Calls `draw` in parallel with a backend for every horizontal band of the drawing area, the
+    /// transform to its pixels, and its size. Returns false without drawing if that isn't possible.
+    fn draw_bands(&mut self, _draw: &(dyn Fn(&mut dyn Backend, Affine, Size) + Sync)) -> bool {
+        false
+    }
     /// `region` is in device space; ignores clip and transform.
     fn clear(&mut self, region: Option<Rect>, color: Color);
 }
@@ -69,6 +74,24 @@ impl<'a> RenderCx<'a> {
     /// Draws a complete SVG document (with xml header and root element) scaled into `dst`.
     pub fn draw_svg(&mut self, svg: &str, dst: Rect) -> anyhow::Result<()> {
         self.backend.draw_svg(svg, dst, self.transform)
+    }
+
+    /// Draws many shapes on several threads. Each call of `draw` covers a part of the drawing area
+    /// and can skip what is outside of the given rectangle, which is in user space.
+    pub fn draw_in_bands(&mut self, draw: impl Fn(&mut RenderCx, Rect) + Sync) {
+        let transform = self.transform;
+        let is_drawn = self.backend.draw_bands(&|backend, to_band, size| {
+            let transform = to_band * transform;
+            let visible = transform.inverse().transform_rect_bbox(size.to_rect());
+            draw(&mut RenderCx::new(backend, transform), visible);
+        });
+        if !is_drawn {
+            let everything = f64::INFINITY;
+            draw(
+                self,
+                Rect::new(-everything, -everything, everything, everything),
+            );
+        }
     }
 
     pub(crate) fn emits_text(&self) -> bool {

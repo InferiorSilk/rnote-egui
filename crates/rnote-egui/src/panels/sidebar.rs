@@ -81,8 +81,9 @@ impl Sidebar<'_> {
                         {
                             hide = true;
                         }
+                        view_switcher(ui, page);
                     },
-                    |ui| view_switcher(ui, page),
+                    |_| {},
                     |ui| {
                         if collapsed
                             && side == Side::Left

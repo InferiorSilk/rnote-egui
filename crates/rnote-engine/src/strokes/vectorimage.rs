@@ -12,7 +12,7 @@ use kurbo::Shape;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::glamx::DAffine2;
 use p2d::math::Vector2;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use rnote_compose::Color;
 use rnote_compose::Transformable;
 use rnote_compose::ext::{AabbExt, DAffine2Ext};
@@ -26,13 +26,16 @@ use std::time::Instant;
 
 /// The size formulas are typeset at, before any scaling.
 const FORMULA_FONT_SIZE: f64 = 32.0;
-const SVG_TREE_CACHE_CAPACITY: usize = 2;
+/// Memory of the cached pages, enough for all visible pages of a zoomed out document.
+const SVG_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+/// Memory of a parsed tree relative to the length of its source.
+const SVG_TREE_BYTES_PER_SOURCE_BYTE: usize = 12;
 const SVG_PREVIEW_SCALE: f64 = 0.5;
 const SVG_PREVIEW_MAX_PIXELS: f64 = 4_000_000.0;
 
 struct SvgRenderCacheEntry {
     source: VectorImage,
-    tree: usvg::Tree,
+    scene: rnote_render::SvgScene,
     document_scale: f64,
     preview: OnceLock<Option<Image>>,
 }
@@ -122,7 +125,7 @@ fn cached_svg_assets(image: &VectorImage) -> anyhow::Result<Arc<SvgRenderCacheEn
         )
     };
     let entry = Arc::new(SvgRenderCacheEntry {
-        tree,
+        scene: rnote_render::SvgScene::new(tree),
         document_scale,
         source: image.clone(),
         preview: OnceLock::new(),
@@ -132,13 +135,19 @@ fn cached_svg_assets(image: &VectorImage) -> anyhow::Result<Arc<SvgRenderCacheEn
         return Ok(cached.clone());
     }
     cache.push_back(entry.clone());
-    while cache.len() > SVG_TREE_CACHE_CAPACITY {
-        cache.pop_front();
+    let mut bytes: usize = cache.iter().map(|entry| entry.bytes()).sum();
+    while bytes > SVG_CACHE_MAX_BYTES && cache.len() > 2 {
+        let evicted = cache.pop_front().expect("the cache holds several entries");
+        bytes -= evicted.bytes();
     }
     Ok(entry)
 }
 
 impl SvgRenderCacheEntry {
+    fn bytes(&self) -> usize {
+        self.source.svg_data.len() * SVG_TREE_BYTES_PER_SOURCE_BYTE + self.scene.image_bytes()
+    }
+
     fn rasterize(
         &self,
         scale: f64,
@@ -147,8 +156,7 @@ impl SvgRenderCacheEntry {
     ) -> anyhow::Result<rnote_render::Pixels> {
         let offset = offset / self.document_scale;
         let extent = extent / self.document_scale;
-        rnote_render::rasterize_svg_tree_region(
-            &self.tree,
+        self.scene.rasterize_region(
             scale * self.document_scale,
             offset.x,
             offset.y,
@@ -570,12 +578,11 @@ impl VectorImage {
         );
         // Retry only failed pages directly from PDF, retaining their original layout.
         // The SVG parser's resource limits still apply to all vector imports.
-        let cache = hayro::RenderCache::new();
         let fallback_started = Instant::now();
         let strokes = converted
-            .into_iter()
+            .into_par_iter()
             .enumerate()
-            .map(|(index, result)| {
+            .map_init(hayro::RenderCache::new, |cache, (index, result)| {
                 let (bounds, err) = match result {
                     Ok(stroke) => return Ok(stroke),
                     Err(failure) => failure,
@@ -593,26 +600,14 @@ impl VectorImage {
                     "PDF page {} exceeds the bitmap limit. Reduce the bitmap scale.",
                     page_i + 1
                 );
-                let zoom = (scale * page_zoom_fit) as f32;
-                let settings = hayro::PixmapSettings {
-                    x_scale: zoom,
-                    y_scale: zoom,
-                    bg_color: hayro::vello_cpu::color::AlphaColor::WHITE,
-                };
-                let png = hayro::render(
+                Ok(Stroke::BitmapImage(super::BitmapImage::from_pdf_page(
                     page,
-                    &cache,
+                    cache,
                     &interpreter_settings,
-                    &Default::default(),
-                    &settings,
-                )
-                .into_png()?;
-                super::BitmapImage::from_image_bytes(
-                    &png,
+                    scale * page_zoom_fit,
                     bounds.mins,
-                    ImageSizeOption::ImposeSize(size),
-                )
-                .map(Stroke::BitmapImage)
+                    size,
+                )))
             })
             .collect::<Result<Vec<_>, _>>()?;
         tracing::info!(

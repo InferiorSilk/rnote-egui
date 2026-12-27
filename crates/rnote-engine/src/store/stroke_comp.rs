@@ -1,7 +1,6 @@
 // Imports
 use super::StrokeKey;
 use super::change::{StrokeChange, TransformKind};
-use super::chrono_comp::StrokeLayer;
 use super::render_comp::RenderCompState;
 use crate::engine::{LayeredStroke, StrokeContent};
 use crate::strokes::{Content, Stroke};
@@ -98,12 +97,38 @@ impl StrokeStore {
             .collect()
     }
 
-    /// Storke keys in the order that they should be rendered.
+    /// Stroke keys in the order that they are stacked, including those on hidden layers.
+    pub(crate) fn stroke_keys_as_stacked(&self) -> Vec<StrokeKey> {
+        let mut keys = self.stroke_keys_unordered();
+        self.sort_keys_chrono(&mut keys);
+        keys
+    }
+
+    /// Stroke keys in the order that they should be rendered.
     pub(crate) fn stroke_keys_as_rendered(&self) -> Vec<StrokeKey> {
-        self.keys_sorted_chrono()
-            .into_iter()
-            .filter(|&key| !(self.trashed(key).unwrap_or(false)))
-            .collect::<Vec<StrokeKey>>()
+        let mut keys = self.stroke_keys_unordered();
+        keys.retain(|&key| self.is_shown(key));
+        self.sort_keys_chrono(&mut keys);
+        keys
+    }
+
+    /// The strokes for which the condition is true, in the order that they should be rendered.
+    pub(crate) fn strokes_as_rendered_where(
+        &self,
+        condition: impl Fn(&Stroke) -> bool,
+    ) -> Vec<(StrokeKey, Arc<Stroke>)> {
+        let mut keys: Vec<StrokeKey> = self
+            .stroke_components
+            .iter()
+            .filter(|(key, stroke)| {
+                condition(stroke) && !self.trashed(*key).unwrap_or(false) && self.is_shown(*key)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        self.sort_keys_chrono(&mut keys);
+        keys.into_iter()
+            .map(|key| (key, Arc::clone(&self.stroke_components[key])))
+            .collect()
     }
 
     /// Stroke keys intersecting the given bounds, in the order that they should be rendered.
@@ -113,7 +138,7 @@ impl StrokeStore {
     ) -> Vec<StrokeKey> {
         self.keys_sorted_chrono_intersecting_bounds(bounds)
             .into_iter()
-            .filter(|&key| !(self.trashed(key).unwrap_or(false)))
+            .filter(|&key| !(self.trashed(key).unwrap_or(false)) && self.is_shown(key))
             .collect::<Vec<StrokeKey>>()
     }
 
@@ -121,28 +146,8 @@ impl StrokeStore {
     pub(crate) fn stroke_keys_as_rendered_in_bounds(&self, bounds: Aabb) -> Vec<StrokeKey> {
         self.keys_sorted_chrono_in_bounds(bounds)
             .into_iter()
-            .filter(|&key| !(self.trashed(key).unwrap_or(false)))
+            .filter(|&key| !(self.trashed(key).unwrap_or(false)) && self.is_shown(key))
             .collect::<Vec<StrokeKey>>()
-    }
-
-    /// Stroke keys intersecting the given bounds, in the order that they should be rendered.
-    /// partitioned into layers that need special handling during rendering.
-    ///
-    /// Returns a tuple of `(regular layer keys, highlighter layer keys)`.
-    #[allow(unused)]
-    pub(crate) fn stroke_keys_as_rendered_intersecting_bounds_partitioned(
-        &self,
-        bounds: Aabb,
-    ) -> (Vec<StrokeKey>, Vec<StrokeKey>) {
-        self.stroke_keys_as_rendered_intersecting_bounds(bounds)
-            .into_iter()
-            .partition(|key| {
-                self.chrono_components
-                    .get(*key)
-                    .map(|chrono_comp| chrono_comp.layer)
-                    .unwrap_or_default()
-                    != StrokeLayer::Highlighter
-            })
     }
 
     /// Clone the strokes for the given keys.
@@ -188,46 +193,42 @@ impl StrokeStore {
 
     /// Calculate the height needed to fit all strokes.
     pub(crate) fn calc_height(&self) -> f64 {
-        let strokes_iter = self
-            .stroke_keys_unordered()
-            .into_iter()
-            .filter_map(|key| self.stroke_components.get(key));
-
-        let strokes_min_y = strokes_iter
-            .clone()
-            .fold(0.0, |acc, stroke| stroke.bounds().mins[1].min(acc));
-        let strokes_max_y = strokes_iter.fold(0.0, |acc, stroke| stroke.bounds().maxs[1].max(acc));
-
-        strokes_max_y - strokes_min_y
+        let (min_y, max_y) = self.content_range(1);
+        max_y - min_y
     }
 
     /// Calculate the width needed to fit all strokes.
     #[allow(unused)]
     pub(crate) fn calc_width(&self) -> f64 {
-        let strokes_iter = self
-            .stroke_keys_unordered()
-            .into_iter()
-            .filter_map(|key| self.stroke_components.get(key));
+        let (min_x, max_x) = self.content_range(0);
+        max_x - min_x
+    }
 
-        let strokes_min_x = strokes_iter
-            .clone()
-            .fold(0.0, |acc, stroke| stroke.bounds().mins[0].min(acc));
-        let strokes_max_x = strokes_iter.fold(0.0, |acc, stroke| stroke.bounds().maxs[0].max(acc));
+    /// The range from the origin that contains all strokes on the given axis.
+    fn content_range(&self, axis: usize) -> (f64, f64) {
+        self.stroke_components
+            .keys()
+            .filter(|&key| !self.trashed(key).unwrap_or(false))
+            .filter_map(|key| self.key_tree.bounds(key))
+            .fold((0.0, 0.0), |(min, max), bounds| {
+                (bounds.mins[axis].min(min), bounds.maxs[axis].max(max))
+            })
+    }
 
-        strokes_max_x - strokes_min_x
+    pub(crate) fn stroke_bounds(&self, key: StrokeKey) -> Option<Aabb> {
+        self.key_tree.bounds(key)
     }
 
     /// Generate the enclosing bounds for the given keys.
     pub(crate) fn bounds_for_strokes(&self, keys: &[StrokeKey]) -> Option<Aabb> {
         let mut keys_iter = keys.iter();
         let key = keys_iter.next()?;
-        let first = self.stroke_components.get(*key)?;
-        let mut bounds = first.bounds();
+        let mut bounds = self.key_tree.bounds(*key)?;
 
         keys_iter
-            .filter_map(|&key| self.stroke_components.get(key))
-            .for_each(|stroke| {
-                bounds.merge(&stroke.bounds());
+            .filter_map(|&key| self.key_tree.bounds(key))
+            .for_each(|stroke_bounds| {
+                bounds.merge(&stroke_bounds);
             });
 
         Some(bounds)
@@ -383,6 +384,11 @@ impl StrokeStore {
                         }
                         Stroke::DiagramConnector(connector) => {
                             connector.stroke_color = color;
+                            self.set_rendering_dirty(key);
+                            changed = true;
+                        }
+                        Stroke::FillStroke(fill) => {
+                            fill.style.set_stroke_color(color);
                             self.set_rendering_dirty(key);
                             changed = true;
                         }
@@ -597,7 +603,7 @@ impl StrokeStore {
         self.translate_strokes_images(strokes, pivot);
     }
 
-    /// Return the keys for stroke whose hitboxes are contained in the given polygon path.
+    /// Return the keys for strokes of the active layer whose hitboxes are contained in the given polygon path.
     pub(crate) fn strokes_hitboxes_contained_in_path_polygon(
         &mut self,
         path: &[Element],
@@ -623,8 +629,7 @@ impl StrokeStore {
         self.keys_sorted_chrono_intersecting_bounds(bounds)
             .into_iter()
             .filter_map(|key| {
-                // skip if stroke is trashed
-                if self.trashed(key)? {
+                if self.trashed(key)? || !self.can_edit(key) {
                     return None;
                 }
 
@@ -636,6 +641,9 @@ impl StrokeStore {
                 } else if path_polygon
                     .intersects(&crate::utils::p2d_aabb_to_geo_polygon(stroke_bounds))
                 {
+                    if let Stroke::FillStroke(fill) = stroke.as_ref() {
+                        return fill.enclosed_by(&path_polygon).then_some(key);
+                    }
                     for &hitbox_elem in stroke.hitboxes().iter() {
                         if !path_polygon
                             .contains(&crate::utils::p2d_aabb_to_geo_polygon(hitbox_elem))
@@ -652,7 +660,7 @@ impl StrokeStore {
             .collect()
     }
 
-    /// Return the keys for strokes whose hitboxes intersect in the given path.
+    /// Return the keys for strokes of the active layer whose hitboxes intersect in the given path.
     pub(crate) fn strokes_hitboxes_intersect_path(
         &mut self,
         path: &[Element],
@@ -678,8 +686,7 @@ impl StrokeStore {
         self.keys_sorted_chrono_intersecting_bounds(bounds)
             .into_iter()
             .filter_map(|key| {
-                // skip if stroke is trashed
-                if self.trashed(key)? {
+                if self.trashed(key)? || !self.can_edit(key) {
                     return None;
                 }
 
@@ -688,6 +695,9 @@ impl StrokeStore {
 
                 if path_linestring.intersects(&crate::utils::p2d_aabb_to_geo_polygon(stroke_bounds))
                 {
+                    if let Stroke::FillStroke(fill) = stroke.as_ref() {
+                        return fill.intersects_path(&path_linestring).then_some(key);
+                    }
                     for &hitbox_elem in stroke.hitboxes().iter() {
                         if path_linestring
                             .intersects(&crate::utils::p2d_aabb_to_geo_polygon(hitbox_elem))
@@ -702,7 +712,7 @@ impl StrokeStore {
             .collect()
     }
 
-    /// Return the keys for strokes whose hitboxes are contained in the given Aabb.
+    /// Return the keys for strokes of the active layer whose hitboxes are contained in the given Aabb.
     pub(crate) fn strokes_hitboxes_contained_in_aabb(
         &mut self,
         aabb: Aabb,
@@ -711,8 +721,7 @@ impl StrokeStore {
         self.keys_sorted_chrono_intersecting_bounds(viewport.merged(&aabb))
             .into_iter()
             .filter_map(|key| {
-                // skip if stroke is trashed
-                if self.trashed(key)? {
+                if self.trashed(key)? || !self.can_edit(key) {
                     return None;
                 }
 
@@ -722,6 +731,10 @@ impl StrokeStore {
                 if aabb.contains(&stroke_bounds) {
                     return Some(key);
                 } else if aabb.intersects(&stroke_bounds) {
+                    // Fill bounds are exact, including small disconnected islands.
+                    if matches!(stroke.as_ref(), Stroke::FillStroke(_)) {
+                        return None;
+                    }
                     for &hitbox_elem in stroke.hitboxes().iter() {
                         if !aabb.contains(&hitbox_elem) {
                             return None;
@@ -736,7 +749,7 @@ impl StrokeStore {
             .collect()
     }
 
-    /// Return the keys for strokes where the given coord is inside at least one of their hitboxes.
+    /// Return the keys for strokes of the active layer where the given coord is inside at least one of their hitboxes.
     pub(crate) fn stroke_hitboxes_contain_coord(
         &self,
         viewport: Aabb,
@@ -747,8 +760,13 @@ impl StrokeStore {
 
         self.stroke_keys_as_rendered_intersecting_bounds(bounds)
             .into_iter()
+            .filter(|&key| self.can_edit(key))
             .filter(|&key| {
                 if let Some(stroke) = self.stroke_components.get(key) {
+                    if let Stroke::FillStroke(fill) = stroke.as_ref() {
+                        return fill.bounds().contains_local_point(coord)
+                            && fill.touches_circle(coord, 0.0);
+                    }
                     stroke
                         .hitboxes()
                         .into_iter()
@@ -774,6 +792,7 @@ impl StrokeStore {
             .collect::<Vec<StrokeKey>>()
     }
 
+    /// Return all keys of the active layer within the given range.
     pub(crate) fn keys_between(
         &self,
         y_start: f64,
@@ -782,7 +801,7 @@ impl StrokeStore {
         limit_movement_vertical_border: bool,
         limit_movement_horizontal_border: bool,
     ) -> Vec<StrokeKey> {
-        self.key_tree.keys_intersecting_bounds(Aabb::new(
+        let mut keys = self.key_tree.keys_intersecting_bounds(Aabb::new(
             Vector2::new(
                 if limit_movement_vertical_border {
                     x_lims.0
@@ -803,7 +822,9 @@ impl StrokeStore {
                     f64::INFINITY
                 },
             ),
-        ))
+        ));
+        keys.retain(|&key| self.can_edit(key));
+        keys
     }
 
     pub(crate) fn filter_keys_intersecting_bounds<'a, I: IntoIterator<Item = &'a StrokeKey>>(
@@ -837,7 +858,8 @@ impl StrokeStore {
             .into_iter()
             .filter(|&key| {
                 selected.contains(&key)
-                    || matches!(self.get_stroke_ref(key), Some(Stroke::DiagramConnector(c))
+                    || self.can_edit(key)
+                        && matches!(self.get_stroke_ref(key), Some(Stroke::DiagramConnector(c))
                         if is_linked(c.start.attached_node_id())
                             && is_linked(c.end.attached_node_id()))
             })
@@ -849,13 +871,13 @@ impl StrokeStore {
             .iter()
             .filter_map(|&key| {
                 let stroke = self.stroke_components.get(key).cloned()?;
-                let layer = self
-                    .chrono_components
-                    .get(key)
-                    .map(|chrono_comp| chrono_comp.layer)
-                    .unwrap_or_else(|| stroke.extract_default_layer());
+                let chrono = self.chrono_components.get(key).copied().unwrap_or_default();
 
-                Some(LayeredStroke { stroke, layer })
+                Some(LayeredStroke {
+                    stroke,
+                    layer: chrono.layer,
+                    drawing_layer: chrono.drawing_layer,
+                })
             })
             .collect::<Vec<LayeredStroke>>();
 
@@ -869,21 +891,7 @@ impl StrokeStore {
             self.set_trashed(key, true);
         }
 
-        let strokes = keys
-            .iter()
-            .filter_map(|&key| {
-                let stroke = self.stroke_components.get(key).cloned()?;
-                let layer = self
-                    .chrono_components
-                    .get(key)
-                    .map(|chrono_comp| chrono_comp.layer)
-                    .unwrap_or_else(|| stroke.extract_default_layer());
-
-                Some(LayeredStroke { stroke, layer })
-            })
-            .collect::<Vec<LayeredStroke>>();
-
-        StrokeContent::default().with_strokes(strokes)
+        self.fetch_stroke_content(keys)
     }
 
     /// Paste the clipboard content as a selection.
@@ -910,7 +918,7 @@ impl StrokeStore {
             .strokes
             .into_iter()
             .map(|stroke_content_stroke| {
-                let LayeredStroke { stroke, layer } = stroke_content_stroke;
+                let LayeredStroke { stroke, layer, .. } = stroke_content_stroke;
                 let offset = stroke.bounds().mins - clipboard_bounds.mins;
                 let key = self.insert_stroke((*stroke).clone(), Some(layer));
 

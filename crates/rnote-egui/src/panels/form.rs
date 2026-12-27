@@ -65,6 +65,23 @@ pub fn row<R>(
     let spacing_x = 12.0;
     let width_id = ui.scope_id().with(("form-row", title));
     let known_width = ui.data(|d| d.get_temp::<f32>(width_id));
+    // A wide picker needs its own line on a narrow sidebar.
+    if known_width.is_some_and(|width| width + spacing_x + 96.0 > total_width) {
+        ui.add(egui::Label::new(title).wrap());
+        if !subtitle.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(subtitle)
+                        .small()
+                        .color(theme::palette(ui).fg_muted),
+                )
+                .wrap(),
+            );
+        }
+        let widget = ui.horizontal(add_widget);
+        ui.data_mut(|d| d.insert_temp(width_id, widget.response.rect.width()));
+        return widget.inner;
+    }
     let reserved_right = known_width
         .unwrap_or(64.0)
         .min((total_width - 100.0).max(40.0));

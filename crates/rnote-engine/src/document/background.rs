@@ -1,4 +1,5 @@
 // Imports
+use super::paper::{Paper, PaperLayer};
 use crate::Image;
 use crate::Svg;
 use anyhow::Context;
@@ -326,6 +327,11 @@ pub struct Background {
     pub pattern_size: Vector2,
     #[serde(rename = "pattern_color")]
     pub pattern_color: Color,
+    #[serde(rename = "paper")]
+    pub paper: Paper,
+    /// From `0.0`, no paper to be seen, to `1.0`.
+    #[serde(rename = "paper_strength")]
+    pub paper_strength: f64,
 }
 
 impl Default for Background {
@@ -335,6 +341,8 @@ impl Default for Background {
             pattern: PatternStyle::default(),
             pattern_size: Self::PATTERN_SIZE_DEFAULT,
             pattern_color: Self::PATTERN_COLOR_DEFAULT,
+            paper: Paper::default(),
+            paper_strength: Self::PAPER_STRENGTH_DEFAULT,
         }
     }
 }
@@ -353,6 +361,19 @@ impl Background {
         b: 1.0,
         a: 1.0,
     };
+
+    pub const PAPER_STRENGTH_DEFAULT: f64 = 0.5;
+
+    /// The paper to lay over the document, `None` if there is nothing to be seen of it.
+    pub fn paper_layer(&self) -> Option<PaperLayer> {
+        let strength = self.paper_strength.clamp(0.0, 1.0) as f32;
+        let tile = self.paper.tile().filter(|_| strength > 0.0)?;
+        Some(PaperLayer {
+            paper: self.paper,
+            tile,
+            strength,
+        })
+    }
 
     /// Calculates the tile size as multiple of pattern_size with max size TITLE_MAX_SIZE
     pub(crate) fn tile_size(&self) -> Vector2 {

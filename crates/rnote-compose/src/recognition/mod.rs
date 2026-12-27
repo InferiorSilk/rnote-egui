@@ -6,6 +6,7 @@ pub mod scribble;
 pub mod shape;
 pub mod snap;
 pub mod spline;
+mod squaring;
 mod triangle;
 
 // Re-exports

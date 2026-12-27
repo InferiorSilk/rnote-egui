@@ -25,6 +25,7 @@ impl Default for StrokeWidthPicker {
 }
 
 const PREVIEW_SIZE: f32 = 32.0;
+const MAX_RADIUS: f64 = PREVIEW_SIZE as f64 * 0.5 - 2.0;
 
 /// Radius (or half extents) shown for `width`, approaching `max` asymptotically so that large
 /// widths remain distinguishable.
@@ -55,13 +56,31 @@ impl StrokeWidthPicker {
             ui.spacing_mut().interact_size.x = PREVIEW_SIZE;
             ui.spacing_mut().button_padding.x = 1.;
             let spin = ui
-                .add_sized(
-                    Vec2::splat(PREVIEW_SIZE),
-                    egui::DragValue::new(width)
-                        .range(self.range.clone())
-                        .speed(0.1)
-                        .fixed_decimals(1),
-                )
+                .scope(|ui| {
+                    // Three digits and a decimal need a more compact face in a 32 pt cell.
+                    if *width >= 99.95 {
+                        let style = ui.style_mut();
+                        style.drag_value_text_style = egui::TextStyle::Small;
+                        style
+                            .text_styles
+                            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.));
+                    }
+                    ui.add_sized(
+                        Vec2::splat(PREVIEW_SIZE),
+                        egui::DragValue::new(width)
+                            .range(self.range.clone())
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .custom_formatter(|n, _| {
+                                if n.fract() == 0. {
+                                    format!("{n:.0}")
+                                } else {
+                                    format!("{n:.1}")
+                                }
+                            }),
+                    )
+                })
+                .inner
                 .on_hover_text(tr("Stroke Width"));
             if spin.changed() {
                 if let Some(i) = self.active_preset {
@@ -94,7 +113,7 @@ impl StrokeWidthPicker {
             ui.painter()
                 .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
             let color = ui.visuals().text_color();
-            let radius = preview_extent(width, 22.0) as f32;
+            let radius = preview_extent(width, MAX_RADIUS) as f32;
             ui.painter().circle_filled(rect.center(), radius, color);
         }
         response
@@ -106,13 +125,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn three_digit_widths_fit_the_vertical_toolbar() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::theme::ColorScheme::Dark);
+        let mut picker = StrokeWidthPicker {
+            vertical: true,
+            ..Default::default()
+        };
+        for mut width in [40., 99.9, 130., 130.5, 499.9, 500.] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(PREVIEW_SIZE);
+                let response = picker.show(ui, &mut width);
+                assert!(
+                    response.rect.width() <= PREVIEW_SIZE + 1.,
+                    "{width}: {:?}",
+                    response.rect
+                );
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn preview_extent_is_bounded_and_monotonic() {
         let mut last = 0.0;
-        for w in [0.1, 1.0, 8.0, 50.0, 500.0] {
-            let e = preview_extent(w, 22.0);
-            assert!(e > last && e < 22.0);
+        for w in [0.1, 1.0, 8.0, 16.0, 40.0, 80.0, 500.0] {
+            let e = preview_extent(w, MAX_RADIUS);
+            assert!(e > last && e < MAX_RADIUS);
+            assert!(2.0 * e + 4.0 <= f64::from(PREVIEW_SIZE));
             last = e;
         }
-        assert!((preview_extent(22.0, 22.0) - 11.0).abs() < 1e-12);
+        assert!((preview_extent(MAX_RADIUS, MAX_RADIUS) - MAX_RADIUS * 0.5).abs() < 1e-12);
     }
 }

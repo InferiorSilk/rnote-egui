@@ -43,6 +43,24 @@ impl Default for BitmapImage {
 }
 
 impl Content for BitmapImage {
+    // Unlike `draw()`, this reads the pixels in place. Copying them costs more than drawing a crop.
+    fn gen_image(&self, bounds: Aabb, image_scale: f64) -> anyhow::Result<Image> {
+        Image::gen_with_raster(
+            |width, height, transform| {
+                rnote_render::rasterize_bitmap(
+                    &self.image.data,
+                    (self.image.pixel_width, self.image.pixel_height),
+                    self.rectangle.cuboid.local_aabb().to_kurbo_rect(),
+                    transform * self.rectangle.affine.to_kurbo(),
+                    width,
+                    height,
+                )
+            },
+            bounds,
+            image_scale,
+        )
+    }
+
     fn update_geometry(&mut self) {}
 }
 
@@ -108,7 +126,14 @@ impl BitmapImage {
         pos: Vector2,
         size_option: ImageSizeOption,
     ) -> Result<Self, anyhow::Error> {
-        let image = Image::try_from_encoded_bytes(bytes)?;
+        Ok(Self::from_image(
+            Image::try_from_encoded_bytes(bytes)?,
+            pos,
+            size_option,
+        ))
+    }
+
+    fn from_image(image: Image, pos: Vector2, size_option: ImageSizeOption) -> Self {
         let initial_size = Vector2::new(image.pixel_width as f64, image.pixel_height as f64);
         let (size, resize_ratio) = match size_option {
             ImageSizeOption::RespectOriginalSize => (initial_size, 1.0f64),
@@ -126,7 +151,7 @@ impl BitmapImage {
             affine: transform,
         };
 
-        Ok(Self { image, rectangle })
+        Self { image, rectangle }
     }
 
     pub fn from_pdf_bytes(
@@ -180,10 +205,9 @@ impl BitmapImage {
 
         let x = insert_pos[0];
         let mut y = insert_pos[1];
-        let render_cache = hayro::RenderCache::new();
+        let scale = pdf_import_prefs.bitmap_scalefactor * page_zoom_fit;
 
-        // TODO: investigate if this can be parallelized with rayon's `par_iter()`
-        let pngs = page_range
+        let page_jobs = page_range
             .map(|page_i| {
                 let page = pages
                     .get(page_i)
@@ -194,14 +218,6 @@ impl BitmapImage {
                 };
                 let width = intrinsic_width * page_zoom_fit;
                 let height = intrinsic_height * page_zoom_fit;
-                let render_settings = hayro::RenderSettings::default();
-                let pixmap_settings = hayro::PixmapSettings {
-                    x_scale: (pdf_import_prefs.bitmap_scalefactor * page_zoom_fit) as f32,
-                    y_scale: (pdf_import_prefs.bitmap_scalefactor * page_zoom_fit) as f32,
-                    bg_color: vello_cpu::color::AlphaColor::WHITE,
-                };
-
-                let scale = pdf_import_prefs.bitmap_scalefactor * page_zoom_fit;
                 let pixels = intrinsic_width * scale * intrinsic_height * scale;
                 if !(pixels <= Self::MAX_PDF_PAGE_PIXELS) {
                     return Err(anyhow!(
@@ -210,25 +226,14 @@ impl BitmapImage {
                     ));
                 }
 
-                // TODO: implement drawing page borders.
-                // Possibly with vello-cpu, since it already is a dependency of hayro
-                let pixmap = hayro::render(
-                    page,
-                    &render_cache,
-                    &interpreter_settings,
-                    &render_settings,
-                    &pixmap_settings,
-                );
-                let png_data = pixmap.into_png()?;
-
                 // Center narrower pages within the import width when adjusting the document.
                 let page_x = if pdf_import_prefs.adjust_document {
                     x + (page_width - width) * 0.5
                 } else {
                     x
                 };
-                let image_pos = Vector2::new(page_x, y);
-                let image_size = Vector2::new(width, height);
+                let pos = Vector2::new(page_x, y);
+                let size = Vector2::new(width, height);
 
                 y += match pdf_import_prefs.page_spacing {
                     PdfImportPageSpacing::Continuous => {
@@ -247,14 +252,57 @@ impl BitmapImage {
                     }
                 };
 
-                Ok((png_data, image_pos, image_size))
+                Ok((page, pos, size))
             })
-            .collect::<anyhow::Result<Vec<(Vec<u8>, Vector2, Vector2)>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-        pngs.into_par_iter()
-            .map(|(png_data, pos, size)| {
-                Self::from_image_bytes(&png_data, pos, ImageSizeOption::ImposeSize(size))
+        // TODO: implement drawing page borders.
+        // Possibly with vello-cpu, since it already is a dependency of hayro
+        Ok(page_jobs
+            .into_par_iter()
+            .map_init(hayro::RenderCache::new, |cache, (page, pos, size)| {
+                Self::from_pdf_page(page, cache, &interpreter_settings, scale, pos, size)
             })
-            .collect()
+            .collect())
+    }
+
+    /// Renders a page on white at `scale` and places it at `pos`, stretched to `size`.
+    pub(super) fn from_pdf_page<'a>(
+        page: &'a hayro_syntax::page::Page<'a>,
+        cache: &hayro::RenderCache<'a>,
+        interpreter_settings: &hayro_interpret::InterpreterSettings,
+        scale: f64,
+        pos: Vector2,
+        size: Vector2,
+    ) -> Self {
+        let mut pixmap = hayro::render(
+            page,
+            cache,
+            interpreter_settings,
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: scale as f32,
+                y_scale: scale as f32,
+                bg_color: vello_cpu::color::AlphaColor::WHITE,
+            },
+        );
+        // Blending on white can round the alpha of opaque pixels down.
+        for pixel in pixmap.data_mut() {
+            pixel.a = 255;
+        }
+        let pixels = rnote_render::Pixels {
+            width: pixmap.width().into(),
+            height: pixmap.height().into(),
+            data: pixmap.data_as_u8_slice().to_vec(),
+        };
+        let bounds = Aabb::new(
+            Vector2::ZERO,
+            Vector2::new(pixels.width as f64, pixels.height as f64),
+        );
+        Self::from_image(
+            Image::from_pixels(pixels, bounds),
+            pos,
+            ImageSizeOption::ImposeSize(size),
+        )
     }
 }

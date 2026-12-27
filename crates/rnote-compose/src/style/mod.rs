@@ -72,7 +72,7 @@ impl Style {
         match self {
             Style::Smooth(options) => options.stroke_width,
             Style::Rough(options) => options.stroke_width + RoughOptions::ROUGH_BOUNDS_MARGIN,
-            Style::Textured(options) => options.stroke_width,
+            Style::Textured(options) => options.bounds_margin(),
         }
     }
 

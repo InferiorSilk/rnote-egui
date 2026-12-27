@@ -72,6 +72,43 @@ fn patterned_pen_keeps_pressure_and_gaps_across_input_samples() {
 }
 
 #[test]
+fn light_dashes_match_those_of_a_thinner_stroke() {
+    use rnote_compose::style::{
+        Composer, PressureCurve,
+        smooth::{LineStyle, SmoothOptions},
+    };
+    let path = PenPath::try_from_elements(
+        (0..=180).map(|i| Element::new(Vector2::new(8. + i as f64, 16.), 0.35)),
+    )
+    .unwrap();
+    for line_style in [LineStyle::DashedEquidistant, LineStyle::Dotted] {
+        let mut pen = SmoothOptions::default();
+        pen.pressure_curve = PressureCurve::Linear;
+        pen.stroke_width = 8.;
+        pen.dash_length = 0.4;
+        pen.dash_gap = 0.3;
+        pen.update_line_style(line_style);
+        let mut thin = pen.clone();
+        thin.pressure_curve = PressureCurve::Const;
+        thin.stroke_width *= 0.35;
+        thin.update_piet_stroke_style();
+        let [pen, thin] = [pen, thin].map(|options| {
+            rnote_render::render_raster(200, 32, kurbo::Affine::IDENTITY, |cx| {
+                path.draw_composed(cx, &options);
+                Ok(())
+            })
+            .unwrap()
+            .data
+        });
+        // Dots have a fixed length of 0.001, which shifts the last ones by a few hundredths of a pixel.
+        assert!(
+            pen.iter().zip(&thin).all(|(a, b)| a.abs_diff(*b) <= 32),
+            "{line_style:?}"
+        );
+    }
+}
+
+#[test]
 fn merged_highlights_have_one_opacity_even_in_reverse() {
     use rnote_compose::style::PressureCurve;
     use rnote_compose::style::smooth::SmoothOptions;
@@ -108,6 +145,73 @@ fn merged_highlights_have_one_opacity_even_in_reverse() {
     assert!((101..=103).contains(&merged[0]));
     assert_eq!(merged, [merged[0]; 3]);
     assert!(sample(false)[1] > merged[1]);
+}
+
+#[test]
+fn highlighter_painted_bit_by_bit_looks_like_a_single_fill() {
+    use crate::pens::pensconfig::brushconfig::BrushStyle;
+    use rnote_compose::penevent::PenEvent;
+    use rnote_frame::Command;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    let size = Vector2::new(600., 400.);
+    // The opacity of the ink on every pixel
+    let ink = |engine: &Engine| {
+        let mut alpha = vec![0u8; 600 * 400];
+        for command in engine.render_frame(Aabb::new(Vector2::ZERO, size)).commands {
+            let Command::Texture { texture, rect, .. } = command else {
+                continue;
+            };
+            if texture.width != 256 || rect.width() != 256. {
+                continue;
+            }
+            for (i, pixel) in texture.pixels.chunks(4).enumerate() {
+                let x = rect.x0 as i32 + i as i32 % 256;
+                let y = rect.y0 as i32 + i as i32 / 256;
+                if (0..600).contains(&x) && (0..400).contains(&y) {
+                    alpha[(y * 600 + x) as usize] = pixel[3];
+                }
+            }
+        }
+        alpha
+    };
+
+    for merge in [true, false] {
+        let mut engine = Engine::default();
+        let _ = engine.camera_set_size(size);
+        {
+            let brush = &mut engine.config.write().pens_config.brush_config;
+            brush.select(BrushStyle::Marker);
+            brush.marker_options.merge_highlights = merge;
+        }
+        let now = Instant::now();
+        let mut painted = vec![];
+        for i in 0..300 {
+            let t = f64::from(i) * 0.05;
+            let pos = Vector2::new(300. + t.sin() * 200., 200. + (t * 2.3).cos() * 130.);
+            let event = PenEvent::Down {
+                element: Element::new(pos, 0.5),
+                modifier_keys: HashSet::new(),
+            };
+            let _ = engine.handle_pen_event(event, None, now + Duration::from_millis(5 * i as u64));
+            painted = ink(&engine);
+        }
+        *engine.highlight_cache.lock().unwrap() = None;
+        let filled = ink(&engine);
+
+        let covered = filled.iter().filter(|&&alpha| alpha > 0).count();
+        assert!(covered > 10_000, "{merge}");
+        let different = painted
+            .iter()
+            .zip(&filled)
+            .filter(|(a, b)| a.abs_diff(**b) > 20)
+            .count();
+        assert!(
+            different * 500 < covered,
+            "{merge}: {different} of {covered}"
+        );
+    }
 }
 
 #[test]
@@ -152,6 +256,10 @@ fn dense_pdf_page_falls_back_without_rasterizing_its_neighbor() {
     assert!(matches!(pages[1].0, Stroke::BitmapImage(_)));
     assert!((pages[0].0.bounds().maxs.y - pages[1].0.bounds().mins.y).abs() < 0.01);
     let _ = engine.import_generated_content(pages, true);
+    // The pages touch, but neither is exported with its neighbor.
+    let exported = engine.extract_pages_content(Default::default());
+    assert_eq!(exported.len(), 2);
+    assert!(exported.iter().all(|page| page.strokes.len() == 1));
     assert!((engine.camera.viewport_center().x - engine.document.width / 2.).abs() < 0.01);
 }
 
@@ -774,4 +882,127 @@ fn visible_pdf_pages_never_stay_blank() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     settle(&mut engine, &mut rx, "app back at the top, zoomed out");
+}
+
+#[test]
+fn calligraphy_nib_width_follows_direction_and_rotation() {
+    use kurbo::Shape;
+    use rnote_compose::Transformable;
+    use rnote_compose::style::{
+        PressureCurve,
+        smooth::{Nib, SmoothOptions},
+    };
+    let mut options = SmoothOptions::default();
+    options.pressure_curve = PressureCurve::Const;
+    options.stroke_width = 10.;
+    options.nib = Some(Nib {
+        angle: 0.,
+        thickness: 0.2,
+    });
+    let ink_size = |stroke: &BrushStroke| {
+        let Style::Smooth(options) = &stroke.style else {
+            unreachable!()
+        };
+        stroke.path.ink_outline(options).bounding_box().size()
+    };
+    let line = |end| {
+        let path =
+            PenPath::try_from_elements([Vector2::ZERO, end].map(|p| Element::new(p, 1.))).unwrap();
+        BrushStroke::from_penpath(path, Style::Smooth(options.clone()))
+    };
+    let mut horizontal = line(Vector2::new(100., 0.));
+    assert!((ink_size(&horizontal).height - 2.).abs() < 0.1);
+    assert!((ink_size(&line(Vector2::new(0., 100.))).width - 10.).abs() < 0.1);
+
+    horizontal.rotate(std::f64::consts::FRAC_PI_2, Vector2::ZERO);
+    assert!((ink_size(&horizontal).width - 2.).abs() < 0.1);
+
+    let mut json = serde_json::to_value(&options).unwrap();
+    let restored: SmoothOptions = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(restored.nib, options.nib);
+    json.as_object_mut().unwrap().remove("nib");
+    let legacy: SmoothOptions = serde_json::from_value(json).unwrap();
+    assert_eq!(legacy.nib, None);
+}
+
+#[test]
+fn coarse_texture_stays_within_its_bounds() {
+    use rnote_compose::style::{Composer, textured::TexturedOptions};
+    let options = TexturedOptions {
+        seed: Some(1),
+        stroke_width: 2.,
+        density: 20.,
+        grain: TexturedOptions::GRAIN_MAX,
+        ..Default::default()
+    };
+    let path = PenPath::try_from_elements(
+        [Vector2::new(20., 20.), Vector2::new(80., 20.)].map(|p| Element::new(p, 1.)),
+    )
+    .unwrap();
+    let bounds = path.composed_bounds(&options);
+    let pixels = rnote_render::render_raster(100, 40, kurbo::Affine::IDENTITY, |cx| {
+        path.draw_composed(cx, &options);
+        Ok(())
+    })
+    .unwrap();
+    let painted = (0..4000).filter(|i| pixels.data[i * 4 + 3] > 0);
+    let mut count = 0;
+    for i in painted {
+        let (x, y) = ((i % 100) as f64, (i / 100) as f64);
+        assert!(x + 1. >= bounds.mins.x && x <= bounds.maxs.x);
+        assert!(y + 1. >= bounds.mins.y && y <= bounds.maxs.y);
+        count += 1;
+    }
+    assert!(count > 50);
+}
+
+#[test]
+fn media_look_the_same_in_parts_and_leave_more_color_under_pressure() {
+    use rnote_compose::style::{
+        Composer,
+        textured::{Medium, TexturedOptions},
+    };
+    let options = TexturedOptions {
+        medium: Medium::Pencil,
+        stroke_width: 8.,
+        ..Default::default()
+    };
+    // The offset splits the image differently, but has to hit the same paper.
+    let render = |pressure: f64, offset: f64| {
+        let path = PenPath::try_from_elements(
+            [20., 50., 80.].map(|x| Element::new(Vector2::new(x, 20.), pressure)),
+        )
+        .unwrap();
+        let transform = kurbo::Affine::scale(2.) * kurbo::Affine::translate((-offset, 0.));
+        let pixels = rnote_render::render_raster(100, 80, transform, |cx| {
+            path.draw_composed(cx, &options);
+            Ok(())
+        })
+        .unwrap();
+        pixels.data.chunks(4).map(|p| p[3]).collect::<Vec<_>>()
+    };
+    let (whole, moved) = (render(0.9, 10.), render(0.9, 20.));
+    for y in 0..80 {
+        for x in 20..100 {
+            let (a, b) = (whole[y * 100 + x], moved[y * 100 + x - 20]);
+            assert!(a.abs_diff(b) <= 2, "{x} {y}: {a} {b}");
+        }
+    }
+    let ink = |alphas: Vec<u8>| alphas.into_iter().map(u64::from).sum::<u64>();
+    assert!(ink(render(0.9, 10.)) > ink(render(0.2, 10.)) * 3 / 2);
+}
+
+#[test]
+fn paper_covers_the_page_but_not_the_tools() {
+    use crate::document::Paper;
+    let mut engine = load(&fixtures()[0]);
+    let surface = Aabb::new(Vector2::ZERO, Vector2::new(800., 600.));
+    let _ = engine.camera_set_size(surface.maxs);
+    let is_paper = |c: &Command| matches!(c, Command::Paper { .. });
+    assert!(!engine.render_frame(surface).commands.iter().any(is_paper));
+
+    engine.document.config.background.paper = Paper::ColdPress;
+    let commands = engine.render_frame(surface).commands;
+    let paper = commands.iter().position(is_paper).unwrap();
+    assert!(matches!(commands[paper + 1], Command::PopClip));
 }

@@ -8,6 +8,7 @@ use p2d::math::Vector2;
 use rnote_compose::Transformable;
 use rnote_compose::ext::{AabbExt, DAffine2Ext};
 use rnote_compose::shapes::{Rectangle, Shapeable};
+use rnote_compose::style::textured::PaintedImage;
 use rnote_render::{Pixels, RenderCx};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Cursor};
@@ -144,6 +145,19 @@ impl Transformable for Image {
     }
 }
 
+impl From<PaintedImage> for Image {
+    fn from(painted: PaintedImage) -> Self {
+        Self::from_pixels(
+            Pixels {
+                width: painted.width,
+                height: painted.height,
+                data: painted.pixels,
+            },
+            painted.bounds,
+        )
+    }
+}
+
 impl Image {
     /// Largest accepted width or height of an image decoded from untrusted bytes.
     const MAX_DECODE_DIMENSION: u32 = 16384;
@@ -240,6 +254,39 @@ impl Image {
         Ok(bytes_buf.into_inner())
     }
 
+    /// Makes what a circle covers on its way between two positions transparent. Returns false if
+    /// it does not reach the image, which has to be upright.
+    pub(crate) fn erase(&mut self, from: Vector2, to: Vector2, radius: f64) -> bool {
+        let bounds = self.rectangle.bounds();
+        let size = Vector2::new(f64::from(self.pixel_width), f64::from(self.pixel_height));
+        let scale = size / bounds.extents();
+        let covered = Aabb::new(from.min(to), from.max(to)).loosened(radius);
+        let first = ((covered.mins - bounds.mins) * scale)
+            .floor()
+            .max(Vector2::ZERO);
+        let end = ((covered.maxs - bounds.mins) * scale).ceil().min(size);
+        if first.x >= end.x || first.y >= end.y {
+            return false;
+        }
+        let (way, width) = (to - from, self.pixel_width as usize);
+        let data = Arc::make_mut(&mut self.data);
+        for y in first.y as usize..end.y as usize {
+            for x in first.x as usize..end.x as usize {
+                let pos = bounds.mins + Vector2::new(x as f64 + 0.5, y as f64 + 0.5) / scale;
+                let t = (pos - from).dot(way) / way.length_squared().max(f64::MIN_POSITIVE);
+                let distance = pos.distance(from + way * t.clamp(0.0, 1.0));
+                let kept = ((distance - radius) * scale.x + 0.5).clamp(0.0, 1.0);
+                if kept < 1.0 {
+                    let i = 4 * (y * width + x);
+                    for value in &mut data[i..i + 4] {
+                        *value = (f64::from(*value) * kept).round() as u8;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Creates a texture sharing the pixel data of the image.
     pub fn to_texture(&self) -> anyhow::Result<rnote_frame::Texture> {
         self.assert_valid()?;
@@ -253,14 +300,26 @@ impl Image {
     }
 
     /// Generates an image with a provided closure that draws onto a [RenderCx].
-    pub fn gen_with_piet<F>(
-        draw_func: F,
-        mut bounds: Aabb,
-        image_scale: f64,
-    ) -> anyhow::Result<Self>
+    pub fn gen_with_piet<F>(draw_func: F, bounds: Aabb, image_scale: f64) -> anyhow::Result<Self>
     where
         F: FnOnce(&mut RenderCx) -> anyhow::Result<()>,
     {
+        Self::gen_with_raster(
+            |width, height, transform| {
+                rnote_render::render_raster(width, height, transform, draw_func)
+            },
+            bounds,
+            image_scale,
+        )
+    }
+
+    /// Generates an image with a provided closure that rasterizes it, given its width and height
+    /// in pixels and the transform from document coordinates to pixels.
+    pub(crate) fn gen_with_raster(
+        rasterize: impl FnOnce(u32, u32, kurbo::Affine) -> anyhow::Result<Pixels>,
+        mut bounds: Aabb,
+        image_scale: f64,
+    ) -> anyhow::Result<Self> {
         bounds.ensure_positive();
         bounds.loosen(1.0);
         bounds.assert_valid()?;
@@ -274,8 +333,7 @@ impl Image {
         let height_scaled = ((bounds.extents()[1]) * image_scale).round() as u32;
         let transform = kurbo::Affine::scale(image_scale)
             * kurbo::Affine::translate((-bounds.mins[0], -bounds.mins[1]));
-        let pixels =
-            rnote_render::render_raster(width_scaled, height_scaled, transform, draw_func)?;
+        let pixels = rasterize(width_scaled, height_scaled, transform)?;
 
         Ok(Self::from_pixels(pixels, bounds))
     }

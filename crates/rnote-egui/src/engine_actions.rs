@@ -25,7 +25,10 @@ pub fn perform(
     respect_borders: bool,
 ) -> Option<Vec<Action>> {
     let clipboard_result = match action {
-        Action::ClipboardCopy => clipboard.copy(document).map(|()| Vec::new()),
+        Action::ClipboardCopy => {
+            clipboard.copy(document, ctx);
+            return Some(Vec::new());
+        }
         Action::ClipboardCut => clipboard.cut(document).map(|()| Vec::new()),
         Action::ClipboardPaste => {
             let target_pos = crate::keyboard::canvas_pointer_pos(ctx).map(|pos| {

@@ -37,6 +37,8 @@ pub struct SmoothOptions {
     pub dash_gap: f64,
     /// Paint overlapping marker strokes of this color and opacity as one layer.
     pub merge_highlights: bool,
+    /// Shapes pen paths like a broad-edged nib. When set to None, the pen tip is round.
+    pub nib: Option<Nib>,
     /// The inner piet::StrokeStyle, computed using the stroke_width, line_style, and line_cap.
     #[serde(skip)]
     pub piet_stroke_style: piet::StrokeStyle,
@@ -55,6 +57,7 @@ impl Default for SmoothOptions {
             line_style,
             line_cap,
             merge_highlights: false,
+            nib: None,
             dash_length: 1.,
             dash_gap: 1.,
             piet_stroke_style: Self::compute_piet_stroke_style(
@@ -166,6 +169,7 @@ impl<'de> Deserialize<'de> for SmoothOptions {
             #[serde(rename = "line_cap")]
             pub line_cap: LineCap,
             pub merge_highlights: bool,
+            pub nib: Option<Nib>,
             pub dash_length: f64,
             pub dash_gap: f64,
         }
@@ -180,6 +184,7 @@ impl<'de> Deserialize<'de> for SmoothOptions {
                     line_style: value.line_style,
                     line_cap: value.line_cap,
                     merge_highlights: value.merge_highlights,
+                    nib: value.nib,
                     dash_length: value.dash_length,
                     dash_gap: value.dash_gap,
                 }
@@ -202,6 +207,7 @@ impl<'de> Deserialize<'de> for SmoothOptions {
             line_style: precursor.line_style,
             line_cap: precursor.line_cap,
             merge_highlights: precursor.merge_highlights,
+            nib: precursor.nib,
             dash_length: precursor.dash_length,
             dash_gap: precursor.dash_gap,
             piet_stroke_style: Self::compute_piet_stroke_style(
@@ -213,6 +219,32 @@ impl<'de> Deserialize<'de> for SmoothOptions {
             ),
         })
     }
+}
+
+/// A flat, elliptical pen tip. Its long side is as wide as the stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename = "nib")]
+pub struct Nib {
+    /// Direction of the long side in radians, clockwise from the x-axis.
+    pub angle: f64,
+    /// Length of the short side relative to the long side.
+    pub thickness: f64,
+}
+
+impl Default for Nib {
+    fn default() -> Self {
+        Self {
+            angle: -f64::consts::FRAC_PI_4,
+            thickness: 0.2,
+        }
+    }
+}
+
+impl Nib {
+    /// Minimum thickness.
+    pub const THICKNESS_MIN: f64 = 0.05;
+    /// Maximum thickness, a round tip.
+    pub const THICKNESS_MAX: f64 = 1.0;
 }
 
 /// Line cap present at the start and end of a line

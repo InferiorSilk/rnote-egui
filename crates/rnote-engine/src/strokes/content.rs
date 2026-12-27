@@ -31,6 +31,15 @@ where
         Svg::gen_with_piet(|cx| self.draw(cx, 1.0), bounds)
     }
 
+    /// Generate a bitmap image of the content inside the bounds.
+    fn gen_image(&self, bounds: Aabb, image_scale: f64) -> anyhow::Result<Image> {
+        Image::gen_with_piet(
+            |piet_cx| self.draw(piet_cx, image_scale),
+            bounds,
+            image_scale,
+        )
+    }
+
     /// Generate bitmap images for rendering in the app.
     ///
     /// A larger `image_scale` value renders them in a higher than native resolution (usually set as the camera zoom).
@@ -43,18 +52,12 @@ where
         let bounds = self.bounds();
 
         if viewport.contains(&bounds) {
-            Ok(GeneratedContentImages::Full(vec![Image::gen_with_piet(
-                |piet_cx| self.draw(piet_cx, image_scale),
-                bounds,
-                image_scale,
-            )?]))
+            Ok(GeneratedContentImages::Full(vec![
+                self.gen_image(bounds, image_scale)?,
+            ]))
         } else if let Some(intersection_bounds) = viewport.intersection(&bounds) {
             Ok(GeneratedContentImages::Partial {
-                images: vec![Image::gen_with_piet(
-                    |piet_cx| self.draw(piet_cx, image_scale),
-                    intersection_bounds,
-                    image_scale,
-                )?],
+                images: vec![self.gen_image(intersection_bounds, image_scale)?],
                 viewport,
             })
         } else {

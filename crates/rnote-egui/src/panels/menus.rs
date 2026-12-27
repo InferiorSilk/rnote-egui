@@ -328,9 +328,14 @@ pub struct MainHeader<'a> {
     pub canvas_menu: &'a mut CanvasMenuState,
     pub collab: &'a mut CollabUiState,
     pub diagram_mode: &'a mut bool,
+    pub artist_mode: &'a mut bool,
+    pub layers: &'a mut dyn FnMut(&mut Ui),
 }
 
 impl MainHeader<'_> {
+    /// The buttons fit into this width, also while sharing the document with others.
+    pub const MIN_WIDTH: f32 = 640.0;
+
     pub fn show(self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let right_side = self.app_menu.sidebar_right_side;
         let sidebar_toggle = |ui: &mut Ui, shown: &mut bool| {
@@ -353,6 +358,8 @@ impl MainHeader<'_> {
             canvas_menu,
             collab,
             diagram_mode,
+            artist_mode,
+            layers,
         } = self;
         let mut start_actions = Vec::new();
         let mut shown = *sidebar_shown;
@@ -410,6 +417,14 @@ impl MainHeader<'_> {
                     "pen-shaper-symbolic",
                     &tr("Diagram Mode (Shapes & Smart Connectors)"),
                 );
+                ui.add_space(4.0);
+                icons::toggle(
+                    ui,
+                    artist_mode,
+                    "artist-mode-symbolic",
+                    &tr("Artist Mode (All Brushes & Fill)"),
+                );
+                layers(ui);
             },
         );
         if !right_side {
@@ -426,4 +441,52 @@ pub fn untitled_title() -> String {
 
 pub fn draft_subtitle() -> String {
     tr("Draft")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+
+    #[test]
+    fn the_header_buttons_fit_into_the_smallest_window() {
+        let ctx = egui::Context::default();
+        icons::install(&ctx);
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(MainHeader::MIN_WIDTH, 460.0));
+        let mut layers_left = 0.0;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let header = MainHeader {
+                    title: "Title",
+                    subtitle: "",
+                    unsaved_changes: false,
+                    sidebar_shown: &mut false,
+                    show_app_menu: true,
+                    focus_mode: false,
+                    window_controls: true,
+                    app_menu: &mut AppMenuState::default(),
+                    canvas_menu: &mut CanvasMenuState::default(),
+                    collab: &mut CollabUiState::default(),
+                    diagram_mode: &mut false,
+                    artist_mode: &mut false,
+                    layers: &mut |ui| {
+                        layers_left = icons::button(ui, "layers-symbolic", "").rect.left();
+                    },
+                };
+                header.show(ui, &mut Vec::new());
+            });
+            output.textures_delta.clear();
+        }
+        let start_right = 3.0 * (icons::BUTTON_SIZE + 3.0);
+        let margins_and_avatars = 70.0;
+        assert!(
+            layers_left > start_right + margins_and_avatars,
+            "{layers_left}"
+        );
+    }
 }

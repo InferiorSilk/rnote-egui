@@ -1,19 +1,23 @@
 // Modules
+mod area;
 mod smoothoptions;
 
 // Re-exports
-pub use smoothoptions::{LineCap, LineStyle, SmoothOptions};
+pub use area::paint_area;
+pub use smoothoptions::{LineCap, LineStyle, Nib, SmoothOptions};
 
 // Imports
 use super::Composer;
 use crate::PenPath;
+use crate::Transformable;
 use crate::ext::Vector2Ext;
-use crate::penpath::{self, Segment};
+use crate::penpath::{self, Element, Segment};
 use crate::shapes::{
     Arrow, CubicBezier, Ellipse, Line, Polygon, Polyline, QuadraticBezier, Rectangle, Shapeable,
 };
 use kurbo::Shape;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
+use p2d::math::Vector2;
 
 impl Composer<SmoothOptions> for Line {
     fn composed_bounds(&self, options: &SmoothOptions) -> Aabb {
@@ -254,8 +258,49 @@ impl Composer<SmoothOptions> for PenPath {
 }
 
 impl PenPath {
+    /// The points of the path with the width of the ink at each, at most as wide as it is drawn.
+    pub fn ink_line(
+        &self,
+        width: f64,
+        curve: crate::style::PressureCurve,
+        nib: Option<Nib>,
+    ) -> Vec<(Vector2, f64)> {
+        let thickness = nib.map_or(1., |nib| {
+            nib.thickness.clamp(Nib::THICKNESS_MIN, Nib::THICKNESS_MAX)
+        });
+        let width = |pressure| curve.apply(width, pressure) * thickness;
+        let mut prev = self.start;
+        let mut points = vec![(prev.pos, width(prev.pressure))];
+        for seg in &self.segments {
+            let end = seg.end();
+            with_lines(prev.pos, seg, |lines| {
+                points.extend(lines.iter().zip(1..).map(|(line, i)| {
+                    let t = f64::from(i) / lines.len() as f64;
+                    let pressure = prev.pressure + (end.pressure - prev.pressure) * t;
+                    (line.end, width(pressure))
+                }));
+            });
+            prev = end;
+        }
+        points
+    }
+
     /// Use the same sampled curve and pressure interpolation for every pen pattern.
     pub fn ink_outline(&self, options: &SmoothOptions) -> kurbo::BezPath {
+        let Some(nib) = options.nib else {
+            return self.round_ink_outline(options);
+        };
+        // Drawing with an ellipse equals drawing with a circle in a space stretched across the nib.
+        let thickness = nib.thickness.clamp(Nib::THICKNESS_MIN, Nib::THICKNESS_MAX);
+        let mut path = self.clone();
+        path.rotate(-nib.angle, Vector2::ZERO);
+        path.scale(Vector2::new(1., 1. / thickness));
+        kurbo::Affine::rotate(nib.angle)
+            * kurbo::Affine::scale_non_uniform(1., thickness)
+            * path.round_ink_outline(options)
+    }
+
+    fn round_ink_outline(&self, options: &SmoothOptions) -> kurbo::BezPath {
         let mut offset = options.piet_stroke_style.dash_offset;
         let mut full_path = kurbo::BezPath::new();
         let mut single_pos = true;
@@ -271,6 +316,7 @@ impl PenPath {
                         lines,
                         width(prev.pressure),
                         width(end.pressure),
+                        dash_scale(prev, end, options),
                         options,
                     ));
                 });
@@ -287,8 +333,8 @@ impl PenPath {
         full_path
     }
 
-    /// Distance used by live stroke fragments, measured on the same curve as the final ink.
-    pub fn ink_length(&self, range: std::ops::Range<usize>) -> f64 {
+    /// How far the dash pattern advances over the segments, measured on the same curve as the final ink.
+    pub fn dash_distance(&self, range: std::ops::Range<usize>, options: &SmoothOptions) -> f64 {
         let mut prev = if range.start == 0 {
             self.start
         } else {
@@ -297,9 +343,10 @@ impl PenPath {
         let mut total = 0.;
         for seg in &self.segments[range] {
             if seg.end().pos != prev.pos {
+                let scale = dash_scale(prev, seg.end(), options);
                 with_lines(prev.pos, seg, |lines| {
                     for line in lines {
-                        total += (line.end - line.start).length();
+                        total += (line.end - line.start).length() / scale;
                     }
                 });
             }
@@ -337,6 +384,13 @@ fn with_lines(start: p2d::math::Vector2, seg: &Segment, visit: impl FnOnce(&[Lin
     }
 }
 
+/// Dashes shrink with the ink where the pen is pressed lightly, like those of a thinner stroke.
+fn dash_scale(start: Element, end: Element, options: &SmoothOptions) -> f64 {
+    let pressure = (start.pressure + end.pressure) * 0.5;
+    // Keeps dashes apart where the pressure fades to nothing.
+    options.pressure_curve.apply(1., pressure).max(0.1)
+}
+
 // Split by distance along the curve, never at input event boundaries. Only painted
 // intervals produce geometry, with the same round caps as continuous ink.
 fn patterned_lines(
@@ -344,12 +398,14 @@ fn patterned_lines(
     lines: &[Line],
     start: f64,
     end: f64,
+    scale: f64,
     options: &SmoothOptions,
 ) -> kurbo::BezPath {
     let pattern = &options.piet_stroke_style.dash_pattern;
     if options.line_style == LineStyle::Solid || pattern.len() != 2 {
         return compose_lines_variable_width(lines, start, end, options);
     }
+    let pattern = [pattern[0] * scale, pattern[1] * scale];
     let period = pattern[0] + pattern[1];
     let mut ink = kurbo::BezPath::new();
     if !period.is_finite() || period < 0.001 {
@@ -362,7 +418,7 @@ fn patterned_lines(
             continue;
         }
         let width = |t: f64| start + (end - start) * (i as f64 + t) / lines.len() as f64;
-        let phase = offset.rem_euclid(period);
+        let phase = (*offset * scale).rem_euclid(period);
         let mut from = if phase < pattern[0] {
             -phase
         } else {
@@ -389,7 +445,7 @@ fn patterned_lines(
             }
             from += period;
         }
-        *offset += length;
+        *offset += length / scale;
     }
     ink
 }

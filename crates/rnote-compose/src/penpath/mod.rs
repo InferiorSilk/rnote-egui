@@ -161,18 +161,26 @@ impl PenPath {
     /// Returns segment indices whose hitboxes intersect a circle of `radius` around `center`,
     /// accounting for `loosened` stroke half-width with Euclidean distance.
     pub fn hittest_circle(&self, center: Vector2, radius: f64, loosened: f64) -> Vec<usize> {
-        let total_r_sq = (radius + loosened).powi(2);
-        self.hitboxes_w_segs_indices()
-            .into_iter()
-            .filter_map(|(i, seg_hitboxes)| {
-                seg_hitboxes
-                    .into_iter()
-                    .any(|hitbox| {
-                        let dx = center[0] - center[0].clamp(hitbox.mins[0], hitbox.maxs[0]);
-                        let dy = center[1] - center[1].clamp(hitbox.mins[1], hitbox.maxs[1]);
-                        dx * dx + dy * dy <= total_r_sq
-                    })
-                    .then_some(i?)
+        /// Covers the rounding errors of the points on curves.
+        const ROUNDING_MARGIN: f64 = 1e-6;
+        let total_r = radius + loosened;
+        let is_hit = |hitbox: &Aabb| {
+            let dx = center[0] - center[0].clamp(hitbox.mins[0], hitbox.maxs[0]);
+            let dy = center[1] - center[1].clamp(hitbox.mins[1], hitbox.maxs[1]);
+            dx * dx + dy * dy <= total_r.powi(2)
+        };
+        let mut start = self.start;
+        self.segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, seg)| {
+                let from = std::mem::replace(&mut start, seg.end());
+                // The hitboxes are only generated for the few segments close to the circle.
+                let is_close = seg
+                    .control_bounds(from.pos)
+                    .loosened(total_r + ROUNDING_MARGIN)
+                    .contains_local_point(center);
+                (is_close && seg.hitboxes(from.pos).iter().any(is_hit)).then_some(i)
             })
             .collect()
     }
@@ -191,65 +199,8 @@ impl PenPath {
 
         let mut prev = self.start;
         for (i, seg) in self.segments.iter().enumerate() {
-            match seg {
-                Segment::LineTo { end } => {
-                    let n_splits = no_subsegments_for_segment_len((end.pos - prev.pos).length());
-                    let line = Line {
-                        start: prev.pos,
-                        end: end.pos,
-                    };
-
-                    hitboxes.push((
-                        Some(i),
-                        line.split(n_splits)
-                            .into_iter()
-                            .map(|line| line.bounds())
-                            .collect(),
-                    ));
-                    prev = *end;
-                }
-                Segment::QuadBezTo { cp, end } => {
-                    let quadbez = QuadraticBezier {
-                        start: prev.pos,
-                        cp: *cp,
-                        end: end.pos,
-                    };
-
-                    let n_splits =
-                        no_subsegments_for_segment_len(quadbez.outline_path().perimeter(0.25));
-
-                    hitboxes.push((
-                        Some(i),
-                        quadbez
-                            .approx_with_lines(n_splits)
-                            .into_iter()
-                            .map(|line| line.bounds())
-                            .collect(),
-                    ));
-                    prev = *end;
-                }
-                Segment::CubBezTo { cp1, cp2, end } => {
-                    let cubbez = CubicBezier {
-                        start: prev.pos,
-                        cp1: *cp1,
-                        cp2: *cp2,
-                        end: end.pos,
-                    };
-
-                    let n_splits =
-                        no_subsegments_for_segment_len(cubbez.outline_path().perimeter(0.25));
-
-                    hitboxes.push((
-                        Some(i),
-                        cubbez
-                            .approx_with_lines(n_splits)
-                            .into_iter()
-                            .map(|line| line.bounds())
-                            .collect(),
-                    ));
-                    prev = *end;
-                }
-            }
+            hitboxes.push((Some(i), seg.hitboxes(prev.pos)));
+            prev = seg.end();
         }
 
         hitboxes
@@ -317,6 +268,51 @@ impl PenPath {
     }
 }
 
+impl Segment {
+    /// The bounds of all points defining the segment, which contain it.
+    fn control_bounds(&self, start: Vector2) -> Aabb {
+        match self {
+            Segment::LineTo { end } => Aabb::from_points([start, end.pos]),
+            Segment::QuadBezTo { cp, end } => Aabb::from_points([start, *cp, end.pos]),
+            Segment::CubBezTo { cp1, cp2, end } => Aabb::from_points([start, *cp1, *cp2, end.pos]),
+        }
+    }
+
+    fn hitboxes(&self, start: Vector2) -> Vec<Aabb> {
+        let lines = match self {
+            Segment::LineTo { end } => {
+                let line = Line {
+                    start,
+                    end: end.pos,
+                };
+                line.split(no_subsegments_for_segment_len((end.pos - start).length()))
+            }
+            Segment::QuadBezTo { cp, end } => {
+                let quadbez = QuadraticBezier {
+                    start,
+                    cp: *cp,
+                    end: end.pos,
+                };
+                quadbez.approx_with_lines(no_subsegments_for_segment_len(
+                    quadbez.outline_path().perimeter(0.25),
+                ))
+            }
+            Segment::CubBezTo { cp1, cp2, end } => {
+                let cubbez = CubicBezier {
+                    start,
+                    cp1: *cp1,
+                    cp2: *cp2,
+                    end: end.pos,
+                };
+                cubbez.approx_with_lines(no_subsegments_for_segment_len(
+                    cubbez.outline_path().perimeter(0.25),
+                ))
+            }
+        };
+        lines.into_iter().map(|line| line.bounds()).collect()
+    }
+}
+
 impl Extend<Segment> for PenPath {
     fn extend<T: IntoIterator<Item = Segment>>(&mut self, iter: T) {
         self.segments.extend(iter);
@@ -336,5 +332,47 @@ pub(crate) fn no_subsegments_for_segment_len(len: f64) -> i32 {
         // capping the no of elements for bigger len's,
         // avoiding huge amounts of hitboxes for large strokes that are drawn when zoomed out
         MAX_SUBSEGMENT_ELEMENTS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_circle_hits_the_segments_whose_hitboxes_it_reaches() {
+        let el = |x: f64, y: f64| Element::new(Vector2::new(x, y), 0.5);
+        let segments = (0..200).map(|i| {
+            let x = f64::from(i) * 7.;
+            let y = (x * 0.05).sin() * 60.;
+            let end = el(x + 7., y);
+            match i % 3 {
+                0 => Segment::LineTo { end },
+                1 => Segment::QuadBezTo {
+                    cp: Vector2::new(x + 3., y + 25.),
+                    end,
+                },
+                _ => Segment::CubBezTo {
+                    cp1: Vector2::new(x - 20., y - 30.),
+                    cp2: Vector2::new(x + 25., y + 40.),
+                    end,
+                },
+            }
+        });
+        let path = PenPath::new_w_segments(el(0., 0.), segments);
+        for i in 0..400 {
+            let center = Vector2::new(f64::from(i) * 3.5, f64::from(i % 40) * 4. - 80.);
+            let expected: Vec<usize> = path
+                .hitboxes_w_segs_indices()
+                .into_iter()
+                .filter(|(_, hitboxes)| {
+                    hitboxes.iter().any(|hitbox| {
+                        center.distance_squared(center.clamp(hitbox.mins, hitbox.maxs)) <= 81.
+                    })
+                })
+                .filter_map(|(i, _)| i)
+                .collect();
+            assert_eq!(path.hittest_circle(center, 8., 1.), expected);
+        }
     }
 }

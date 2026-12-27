@@ -1,17 +1,16 @@
 // Imports
-use super::{Engine, StrokeContent};
+use super::{Engine, LayeredStroke, StrokeContent};
 use crate::fileformats::rnoteformat::RnoteFile;
 use crate::fileformats::{FileFormatSaver, xoppformat};
 use anyhow::Context;
 use futures::channel::oneshot;
-use p2d::bounding_volume::Aabb;
+use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rayon::prelude::*;
 use rnote_compose::SplitOrder;
 use rnote_compose::Transformable;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
-use std::sync::Arc;
 use tracing::error;
 
 /// Document export format.
@@ -359,9 +358,10 @@ impl Engine {
         self.pages_bounds_w_content(page_order)
             .into_iter()
             .map(|bounds| {
-                let keys = self
-                    .store
-                    .stroke_keys_as_rendered_intersecting_bounds(bounds);
+                // Pages of an imported PDF touch each other without being on the next page.
+                let keys = self.store.stroke_keys_as_rendered_intersecting_bounds(
+                    bounds.tightened(Self::STROKE_BOUNDS_INTERSECTION_TOLERANCE),
+                );
 
                 self.stroke_content_from_sorted_keys(keys)
                     .with_bounds(bounds)
@@ -427,7 +427,7 @@ impl Engine {
         rayon::spawn(move || {
             let result = || -> anyhow::Result<Vec<u8>> {
                 let doc_svg = doc_content
-                    .gen_svg(
+                    .gen_svg_on_paper(
                         doc_export_prefs.with_background,
                         doc_export_prefs.with_pattern,
                         doc_export_prefs.optimize_printing,
@@ -468,7 +468,7 @@ impl Engine {
                     .into_par_iter()
                     .filter_map(|page_content| {
                         rnote_render::with_svg_text(|| {
-                            page_content.gen_svg(
+                            page_content.gen_svg_on_paper(
                                 doc_export_prefs.with_background,
                                 doc_export_prefs.with_pattern,
                                 doc_export_prefs.optimize_printing,
@@ -542,69 +542,12 @@ impl Engine {
                     .into_iter()
                     .filter_map(|page_content| {
                         let page_bounds = page_content.bounds()?;
-                        // Translate strokes to to page mins and convert to XoppStrokStyle
-                        let xopp_strokestyles = page_content
-                            .strokes
-                            .into_iter()
-                            .filter_map(|mut stroke_content_stroke| {
-                                let mut stroke =
-                                    Arc::make_mut(&mut stroke_content_stroke.stroke).clone();
-                                stroke.translate(-page_bounds.mins);
-                                stroke.into_xopp(document.config.format.dpi())
+                        let layers = page_content
+                            .drawing_layers()
+                            .flat_map(|strokes| {
+                                xopp_layers(strokes, page_bounds.mins, document.config.format.dpi())
                             })
-                            .collect::<Vec<xoppformat::XoppStrokeType>>();
-
-                        // Extract the strokes
-                        let xopp_strokes = xopp_strokestyles
-                            .iter()
-                            .filter_map(|stroke| {
-                                if let xoppformat::XoppStrokeType::XoppStroke(xoppstroke) = stroke {
-                                    Some(xoppstroke.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<xoppformat::XoppStroke>>();
-
-                        // Extract the texts
-                        let xopp_texts = xopp_strokestyles
-                            .iter()
-                            .filter_map(|stroke| {
-                                if let xoppformat::XoppStrokeType::XoppText(xopptext) = stroke {
-                                    Some(xopptext.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<xoppformat::XoppText>>();
-
-                        // Extract the images
-                        let xopp_images = xopp_strokestyles
-                            .iter()
-                            .filter_map(|stroke| {
-                                if let xoppformat::XoppStrokeType::XoppImage(xoppstroke) = stroke {
-                                    Some(xoppstroke.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<xoppformat::XoppImage>>();
-
-                        // In Rnote images are always rendered below strokes and text.
-                        // To match this behaviour accurately, images are separated into another layer.
-                        let image_layer = xoppformat::XoppLayer {
-                            name: None,
-                            strokes: vec![],
-                            texts: vec![],
-                            images: xopp_images,
-                        };
-
-                        let strokes_layer = xoppformat::XoppLayer {
-                            name: None,
-                            strokes: xopp_strokes,
-                            texts: xopp_texts,
-                            images: vec![],
-                        };
+                            .collect();
 
                         let page_dimensions = crate::utils::convert_coord_dpi(
                             page_bounds.extents(),
@@ -616,7 +559,7 @@ impl Engine {
                             width: page_dimensions[0],
                             height: page_dimensions[1],
                             background: xopp_background.clone(),
-                            layers: vec![image_layer, strokes_layer],
+                            layers,
                         })
                     })
                     .collect::<Vec<xoppformat::XoppPage>>();
@@ -681,7 +624,7 @@ impl Engine {
                     .enumerate()
                     .map(|(i, page_content)| {
                         let page_svg = page_content
-                            .gen_svg(
+                            .gen_svg_on_paper(
                                 doc_pages_export_prefs.with_background,
                                 doc_pages_export_prefs.with_pattern,
                                 doc_pages_export_prefs.optimize_printing,
@@ -733,16 +676,16 @@ impl Engine {
                     .enumerate()
                     .map(|(i, page_content)| {
                         page_content
-                            .gen_svg(
+                            .gen_image_on_paper(
                                 doc_pages_export_prefs.with_background,
                                 doc_pages_export_prefs.with_pattern,
                                 doc_pages_export_prefs.optimize_printing,
                                 DocPagesExportPrefs::MARGIN,
+                                doc_pages_export_prefs.bitmap_scalefactor,
                             )?
                             .ok_or(anyhow::anyhow!(
-                                "Generating Svg for page {i} failed, returned None."
+                                "Generating image for page {i} failed, returned None."
                             ))?
-                            .gen_image(doc_pages_export_prefs.bitmap_scalefactor)?
                             .into_encoded_bytes(
                                 image_format,
                                 Some(doc_pages_export_prefs.jpeg_quality),
@@ -794,7 +737,7 @@ impl Engine {
                 let Some(content) = content else {
                     return Ok(None);
                 };
-                let Some(svg) = content.gen_svg(
+                let Some(svg) = content.gen_svg_on_paper(
                     selection_export_prefs.with_background,
                     selection_export_prefs.with_pattern,
                     selection_export_prefs.optimize_printing,
@@ -834,11 +777,12 @@ impl Engine {
                 let Some(content) = content else {
                     return Ok(None);
                 };
-                let Some(svg) = content.gen_svg(
+                let Some(image) = content.gen_image_on_paper(
                     selection_export_prefs.with_background,
                     selection_export_prefs.with_pattern,
                     selection_export_prefs.optimize_printing,
                     selection_export_prefs.margin,
+                    selection_export_prefs.bitmap_scalefactor,
                 )?
                 else {
                     return Ok(None);
@@ -853,13 +797,10 @@ impl Engine {
                     SelectionExportFormat::Jpeg => image::ImageFormat::Jpeg,
                 };
 
-                Ok(Some(
-                    svg.gen_image(selection_export_prefs.bitmap_scalefactor)?
-                        .into_encoded_bytes(
-                            image_format,
-                            Some(selection_export_prefs.jpeg_quality),
-                        )?,
-                ))
+                Ok(Some(image.into_encoded_bytes(
+                    image_format,
+                    Some(selection_export_prefs.jpeg_quality),
+                )?))
             };
             if oneshot_sender.send(result()).is_err() {
                 error!(
@@ -940,4 +881,32 @@ impl Engine {
 
         oneshot_receiver
     }
+}
+
+/// The strokes of a drawing layer, moved by `-origin`.
+///
+/// In Rnote images are always rendered below strokes and text of the same layer.
+/// To match this behaviour accurately, images are separated into another layer.
+fn xopp_layers(strokes: &[LayeredStroke], origin: Vector2, dpi: f64) -> [xoppformat::XoppLayer; 2] {
+    let empty_layer = || xoppformat::XoppLayer {
+        name: None,
+        strokes: vec![],
+        texts: vec![],
+        images: vec![],
+    };
+    let mut image_layer = empty_layer();
+    let mut strokes_layer = empty_layer();
+    for stroke in strokes {
+        let mut stroke = stroke.stroke.as_ref().clone();
+        stroke.translate(-origin);
+        match stroke.into_xopp(dpi) {
+            Some(xoppformat::XoppStrokeType::XoppStroke(stroke)) => {
+                strokes_layer.strokes.push(stroke);
+            }
+            Some(xoppformat::XoppStrokeType::XoppText(text)) => strokes_layer.texts.push(text),
+            Some(xoppformat::XoppStrokeType::XoppImage(image)) => image_layer.images.push(image),
+            None => {}
+        }
+    }
+    [image_layer, strokes_layer]
 }

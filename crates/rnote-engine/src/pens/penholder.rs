@@ -7,6 +7,7 @@ use super::{
 use crate::DrawableOnDoc;
 use crate::camera::NudgeDirection;
 use crate::engine::{EngineView, EngineViewMut};
+use crate::pens::pensconfig::toolsconfig::ToolStyle;
 use crate::pens::shortcuts::ShortcutAction;
 use crate::widgetflags::WidgetFlags;
 use futures::channel::oneshot;
@@ -86,6 +87,12 @@ impl PenHolder {
     pub fn current_pen_style_w_override(&self, engine_view: &EngineView) -> PenStyle {
         self.pen_mode_state
             .current_style_w_override(&engine_view.config.pens_config)
+    }
+
+    /// Whether the current pen works on the strokes of the active layer.
+    fn edits_layer(&self, engine_view: &EngineViewMut) -> bool {
+        self.current_pen_style_w_override(&engine_view.as_im()) != PenStyle::Tools
+            || engine_view.config.pens_config.tools_config.style == ToolStyle::VerticalSpace
     }
 
     /// The current pen progress.
@@ -207,6 +214,15 @@ impl PenHolder {
 
         if let Some(pen_mode) = pen_mode {
             widget_flags |= self.change_pen_mode(pen_mode, engine_view);
+        }
+
+        if matches!(event, PenEvent::Down { .. })
+            && self.progress != PenProgress::InProgress
+            && self.edits_layer(engine_view)
+            && !engine_view.store.active_layer().is_open()
+        {
+            widget_flags.layer_closed = true;
+            return (EventPropagation::Stop, widget_flags);
         }
 
         // Handle the event with the current pen

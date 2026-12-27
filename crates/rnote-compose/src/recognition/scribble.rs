@@ -7,11 +7,15 @@ use super::{dedup_points, extent, path_length, principal_axis};
 use p2d::math::Vector2;
 
 /// Minimum amount of back and forth passes.
-const MIN_PASSES: usize = 5;
+const MIN_PASSES: usize = 4;
+/// Zigzags with fewer passes than this have to be dense, unlike a "W".
+const MIN_SPARSE_PASSES: usize = 5;
+/// Maximum extent across the main axis of a dense zigzag, relative to its amplitude.
+const DENSE_SPREAD: f64 = 0.6;
 /// A direction change only counts after travelling back this share of the zigzag amplitude.
 const REVERSAL_HYSTERESIS: f64 = 0.25;
 /// Minimum share of motion along the main axis.
-const MIN_AXIS_SHARE: f64 = 0.7;
+const MIN_AXIS_SHARE: f64 = 0.65;
 /// Minimum travelled distance along the main axis, relative to the zigzag amplitude.
 const MIN_TRAVEL: f64 = 3.2;
 /// Crossings needed for a single path to be erased.
@@ -19,7 +23,7 @@ const MIN_CROSSINGS: usize = 2;
 /// Passes which need to cross something for the gesture to count as erasing.
 const MIN_CROSSING_PASSES: usize = 3;
 /// Share of a path which has to be covered to be erased without being crossed.
-const COVERED_SHARE: f64 = 0.85;
+const COVERED_SHARE: f64 = 0.75;
 
 /// A detected zigzag.
 #[derive(Debug, Clone)]
@@ -52,8 +56,7 @@ impl Scribble {
         }
 
         let projected: Vec<f64> = points.iter().map(|p| p.dot(axis)).collect();
-        let range = projected.iter().copied().fold(f64::MIN, f64::max)
-            - projected.iter().copied().fold(f64::MAX, f64::min);
+        let range = spread(projected.iter().copied());
         let hysteresis = range * REVERSAL_HYSTERESIS;
 
         let mut turns = vec![0];
@@ -78,6 +81,10 @@ impl Scribble {
 
         let passes = turns.len() - 1;
         if passes < MIN_PASSES {
+            return None;
+        }
+        let across = spread(points.iter().map(|p| p.dot(axis.perp())));
+        if passes < MIN_SPARSE_PASSES && across > range * DENSE_SPREAD {
             return None;
         }
         let travel: f64 = points
@@ -124,11 +131,11 @@ impl Scribble {
                     crossed.push(pass);
                 }
             }
+            for pass in crossed {
+                crossing_passes[pass] = true;
+            }
             if crossings >= MIN_CROSSINGS {
                 erased.push(index);
-                for pass in crossed {
-                    crossing_passes[pass] = true;
-                }
             }
         }
 
@@ -155,6 +162,13 @@ impl Scribble {
         erased.sort_unstable();
         erased
     }
+}
+
+fn spread(values: impl Iterator<Item = f64>) -> f64 {
+    let (min, max) = values.fold((f64::MAX, f64::MIN), |(min, max), v| {
+        (min.min(v), max.max(v))
+    });
+    max - min
 }
 
 fn segments_cross(a1: Vector2, a2: Vector2, b1: Vector2, b2: Vector2) -> bool {
@@ -230,6 +244,21 @@ mod tests {
         let dot = vec![vec![Vector2::new(50.0, 20.0), Vector2::new(52.0, 21.0)]];
         let paths = [vertical_line(50.0), vertical_line(400.0), dot];
         assert_eq!(scribble.targets(&paths), vec![0, 2]);
+    }
+
+    #[test]
+    fn short_dense_zigzags_erase() {
+        let scribble = Scribble::detect(&zigzag(4, 100.0, 10.0)).expect("a zigzag");
+        assert_eq!(scribble.targets(&[vertical_line(50.0)]), vec![0]);
+    }
+
+    #[test]
+    fn small_letters_crossed_once_each_are_erased() {
+        let scribble = Scribble::detect(&zigzag(5, 100.0, 10.0)).expect("a zigzag");
+        let letter =
+            |x: f64, y: f64| vec![vec![Vector2::new(x, y - 4.0), Vector2::new(x, y + 4.0)]];
+        let letters = [letter(50.0, 15.0), letter(50.0, 25.0), letter(50.0, 35.0)];
+        assert_eq!(scribble.targets(&letters), vec![0, 1, 2]);
     }
 
     #[test]

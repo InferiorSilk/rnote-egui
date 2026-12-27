@@ -2,6 +2,7 @@
 pub mod change;
 pub mod chrono_comp;
 pub mod keytree;
+pub mod layers;
 pub mod render_comp;
 pub mod selection_comp;
 pub mod stroke_comp;
@@ -12,19 +13,21 @@ use crate::diagram::DiagramId;
 pub use change::{StrokeChange, TransformKind};
 pub use chrono_comp::ChronoComponent;
 use keytree::KeyTree;
+pub use layers::{DrawingLayer, LayerId, Layers};
 pub use render_comp::RenderComponent;
-pub use selection_comp::SelectionComponent;
 pub use trash_comp::TrashComponent;
 
 // Imports
 use self::chrono_comp::StrokeLayer;
 use crate::WidgetFlags;
 use crate::engine::EngineSnapshot;
-use crate::strokes::Stroke;
+use crate::strokes::{Content, Stroke};
+use p2d::bounding_volume::Aabb;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
 use slotmap::{SecondaryMap, SlotMap};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
@@ -42,11 +45,13 @@ pub struct HistoryEntry {
     #[serde(rename = "stroke_components")]
     pub stroke_components: Arc<SlotMap<StrokeKey, Arc<Stroke>>>,
     #[serde(rename = "trash_components")]
-    pub trash_components: Arc<SecondaryMap<StrokeKey, Arc<TrashComponent>>>,
+    pub trash_components: Arc<SecondaryMap<StrokeKey, TrashComponent>>,
     #[serde(rename = "chrono_components")]
-    pub chrono_components: Arc<SecondaryMap<StrokeKey, Arc<ChronoComponent>>>,
+    pub chrono_components: Arc<SecondaryMap<StrokeKey, ChronoComponent>>,
     #[serde(rename = "chrono_counter")]
     pub chrono_counter: u32,
+    #[serde(rename = "layers")]
+    pub layers: Arc<Layers>,
 }
 
 impl Default for HistoryEntry {
@@ -58,6 +63,7 @@ impl Default for HistoryEntry {
             chrono_components: Arc::new(SecondaryMap::new()),
 
             chrono_counter: 0,
+            layers: Arc::default(),
         }
     }
 }
@@ -67,7 +73,7 @@ impl Default for HistoryEntry {
 ///     * 'stroke_components': Holds state about geometric properties. These components are special in the way that they are the primary map.
 ///         A new stroke must have this component. (another name for them could be 'geometric_components')
 ///     * 'trash_components': Holds state whether the strokes are trashed
-///     * 'selection_components': Holds state whether the strokes are selected
+///     * 'selected': The keys of the selected strokes
 ///     * 'chrono_components': Holds state about the chronological ordering
 ///     * 'render_components': Holds state about the rendering.
 ///
@@ -81,11 +87,11 @@ pub struct StrokeStore {
     #[serde(rename = "stroke_components")]
     stroke_components: Arc<SlotMap<StrokeKey, Arc<Stroke>>>,
     #[serde(rename = "trash_components")]
-    trash_components: Arc<SecondaryMap<StrokeKey, Arc<TrashComponent>>>,
-    #[serde(rename = "selection_components")]
-    selection_components: Arc<SecondaryMap<StrokeKey, Arc<SelectionComponent>>>,
+    trash_components: Arc<SecondaryMap<StrokeKey, TrashComponent>>,
+    #[serde(skip)]
+    selected: BTreeSet<StrokeKey>,
     #[serde(rename = "chrono_components")]
-    chrono_components: Arc<SecondaryMap<StrokeKey, Arc<ChronoComponent>>>,
+    chrono_components: Arc<SecondaryMap<StrokeKey, ChronoComponent>>,
     /// Incrementing counter for chrono_components.
     ///
     /// Value must be kept equal to the [ChronoComponent] of the newest inserted or modified stroke.
@@ -93,6 +99,9 @@ pub struct StrokeStore {
     chrono_counter: u32,
     #[serde(skip)]
     render_components: SecondaryMap<StrokeKey, RenderComponent>,
+    /// When and where the viewport was when its strokes were last rendered.
+    #[serde(skip)]
+    last_viewport: Option<(Instant, Aabb)>,
     #[serde(skip)]
     history: VecDeque<HistoryEntry>,
     /// The index of the current live document in the history stack.
@@ -109,6 +118,11 @@ pub struct StrokeStore {
     suppress_changes: bool,
     #[serde(skip)]
     changes: Vec<StrokeChange>,
+    #[serde(rename = "layers")]
+    layers: Arc<Layers>,
+    /// The layer the tools work on. Not part of the history.
+    #[serde(rename = "active_layer")]
+    active_layer: LayerId,
 }
 
 impl Default for StrokeStore {
@@ -116,9 +130,10 @@ impl Default for StrokeStore {
         Self {
             stroke_components: Arc::new(SlotMap::with_key()),
             trash_components: Arc::new(SecondaryMap::new()),
-            selection_components: Arc::new(SecondaryMap::new()),
+            selected: BTreeSet::new(),
             chrono_components: Arc::new(SecondaryMap::new()),
             render_components: SecondaryMap::new(),
+            last_viewport: None,
 
             // Start off with state in the history
             history: VecDeque::from(vec![HistoryEntry::default()]),
@@ -130,6 +145,8 @@ impl Default for StrokeStore {
             change_feed_enabled: false,
             suppress_changes: false,
             changes: Vec::new(),
+            layers: Arc::default(),
+            active_layer: LayerId::BASE,
         }
     }
 }
@@ -141,13 +158,15 @@ impl StrokeStore {
     /// Import from a engine snapshot. A loaded strokes store should always be imported with this method.
     ///
     /// The store then needs to update its rendering.
-    pub(crate) fn import_from_snapshot(&mut self, snapshot: &EngineSnapshot) -> WidgetFlags {
+    pub(crate) fn import_from_snapshot(&mut self, snapshot: EngineSnapshot) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
 
         widget_flags |= self.clear();
-        self.stroke_components = Arc::clone(&snapshot.stroke_components);
-        self.chrono_components = Arc::clone(&snapshot.chrono_components);
+        self.stroke_components = snapshot.stroke_components;
+        self.chrono_components = snapshot.chrono_components;
         self.chrono_counter = snapshot.chrono_counter;
+        self.layers = snapshot.layers;
+        self.active_layer = snapshot.active_layer;
 
         // New diagram items must not reuse an ID from the loaded file.
         for stroke in self.stroke_components.values() {
@@ -157,9 +176,13 @@ impl StrokeStore {
                 _ => {}
             }
         }
-        self.update_geometry_for_strokes(&self.keys_unordered());
-        self.rebuild_selection_components_slotmap();
+        Arc::make_mut(&mut self.stroke_components)
+            .values_mut()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .for_each(|stroke| Arc::make_mut(stroke).update_geometry());
         self.rebuild_trash_components_slotmap();
+        self.ensure_layers_of_strokes();
         self.rebuild_render_components_slotmap();
         self.rebuild_rtree();
         if self.change_feed_enabled && !self.suppress_changes {
@@ -181,6 +204,21 @@ impl StrokeStore {
         self.key_tree.rebuild_from_vec(tree_objects);
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_bounds_in_sync(&self) {
+        for (key, stroke) in self.stroke_components.iter() {
+            assert_eq!(self.key_tree.bounds(key), Some(stroke.bounds()));
+        }
+        let mut indexed = self.key_tree.iter().collect::<Vec<_>>();
+        indexed.sort_by_key(|(key, _)| *key);
+        let mut strokes = self.stroke_components.iter().collect::<Vec<_>>();
+        strokes.sort_by_key(|(key, _)| *key);
+        assert_eq!(indexed.len(), strokes.len());
+        for ((indexed, bounds), (key, stroke)) in indexed.into_iter().zip(strokes) {
+            assert_eq!((indexed, bounds), (key, stroke.bounds()));
+        }
+    }
+
     /// Checks the equality of current state to all fields of the given history entry,
     /// doing pointer compares when they are wrapped inside Arc's.
     fn eq_w_history_entry(&self, history_entry: &HistoryEntry) -> bool {
@@ -188,6 +226,7 @@ impl StrokeStore {
             && Arc::ptr_eq(&self.trash_components, &history_entry.trash_components)
             && Arc::ptr_eq(&self.chrono_components, &history_entry.chrono_components)
             && self.chrono_counter == history_entry.chrono_counter
+            && Arc::ptr_eq(&self.layers, &history_entry.layers)
     }
 
     /// Create a history entry from the current state.
@@ -198,6 +237,7 @@ impl StrokeStore {
             trash_components: Arc::clone(&self.trash_components),
             chrono_components: Arc::clone(&self.chrono_components),
             chrono_counter: self.chrono_counter,
+            layers: Arc::clone(&self.layers),
         }
     }
 
@@ -207,20 +247,49 @@ impl StrokeStore {
             self.emit_history_diff(&history_entry);
         }
 
+        // Trashed strokes don't follow changes of the zoom, so they need to be rendered again as well.
+        let changed_strokes = history_entry
+            .stroke_components
+            .iter()
+            .filter(|(key, stroke)| {
+                self.trashed(*key).unwrap_or(true)
+                    || !self
+                        .stroke_components
+                        .get(*key)
+                        .is_some_and(|before| Arc::ptr_eq(before, stroke))
+            })
+            .map(|(key, _)| key)
+            .collect::<Vec<StrokeKey>>();
+        let removed_strokes = self
+            .stroke_components
+            .keys()
+            .filter(|&key| !history_entry.stroke_components.contains_key(key))
+            .collect::<Vec<StrokeKey>>();
+
         self.stroke_components = Arc::clone(&history_entry.stroke_components);
         self.trash_components = Arc::clone(&history_entry.trash_components);
         self.chrono_components = Arc::clone(&history_entry.chrono_components);
         self.chrono_counter = history_entry.chrono_counter;
+        self.set_layers(Arc::clone(&history_entry.layers));
 
-        // Since we don't store the rtree in the history, we need to rebuild it.
-        self.rebuild_rtree();
-        self.rebuild_selection_components_slotmap();
+        // The rtree is not stored in the history.
+        if (changed_strokes.len() + removed_strokes.len()) * 8 > self.stroke_components.len() {
+            self.rebuild_rtree();
+        } else {
+            for key in removed_strokes {
+                self.key_tree.remove_with_key(key);
+            }
+            for &key in &changed_strokes {
+                self.key_tree
+                    .update_with_key(key, self.stroke_components[key].bounds());
+            }
+        }
+        self.selected.clear();
         // Rebuild but retain the render components for the strokes that are found in the history entry.
         // This ensures that we are able to continue displaying the strokes after undo/redo while they are rerendered.
         self.rebuild_retain_valid_keys_render_components();
 
-        let all_strokes = self.stroke_keys_unordered();
-        self.set_rendering_dirty_for_strokes(&all_strokes);
+        self.set_rendering_dirty_for_strokes(&changed_strokes);
     }
 
     pub(crate) fn record_page_resize(&mut self, before: f64, after: f64) -> WidgetFlags {
@@ -377,7 +446,7 @@ impl StrokeStore {
         widget_flags
     }
 
-    /// Insert a new stroke into the store.
+    /// Insert a new stroke into the active drawing layer.
     ///
     /// Optionally a desired layer can be specified, or the default stroke layer is used.
     ///
@@ -387,19 +456,30 @@ impl StrokeStore {
         stroke: Stroke,
         layer: Option<StrokeLayer>,
     ) -> StrokeKey {
-        let bounds = stroke.bounds();
         let layer = layer.unwrap_or_else(|| stroke.extract_default_layer());
+        self.insert_stroke_on(stroke, layer, self.active_layer().id)
+    }
+
+    pub(crate) fn insert_stroke_on(
+        &mut self,
+        stroke: Stroke,
+        layer: StrokeLayer,
+        drawing_layer: LayerId,
+    ) -> StrokeKey {
+        let bounds = stroke.bounds();
+        let drawing_layer = match layer {
+            StrokeLayer::Document => LayerId::BASE,
+            _ => drawing_layer,
+        };
 
         let key = Arc::make_mut(&mut self.stroke_components).insert(Arc::new(stroke));
         self.key_tree.insert_with_key(key, bounds);
         self.chrono_counter += 1;
 
-        Arc::make_mut(&mut self.trash_components).insert(key, Arc::new(TrashComponent::default()));
-        Arc::make_mut(&mut self.selection_components)
-            .insert(key, Arc::new(SelectionComponent::default()));
+        Arc::make_mut(&mut self.trash_components).insert(key, TrashComponent::default());
         Arc::make_mut(&mut self.chrono_components).insert(
             key,
-            Arc::new(ChronoComponent::new(self.chrono_counter, layer)),
+            ChronoComponent::new(self.chrono_counter, layer, drawing_layer),
         );
         self.render_components
             .insert(key, RenderComponent::default());
@@ -414,7 +494,7 @@ impl StrokeStore {
     pub(crate) fn remove_stroke(&mut self, key: StrokeKey) -> Option<Stroke> {
         let was_live = !self.trashed(key).unwrap_or(false);
         Arc::make_mut(&mut self.trash_components).remove(key);
-        Arc::make_mut(&mut self.selection_components).remove(key);
+        self.selected.remove(&key);
         Arc::make_mut(&mut self.chrono_components).remove(key);
         self.render_components.remove(key);
 
@@ -437,10 +517,12 @@ impl StrokeStore {
         }
         Arc::make_mut(&mut self.stroke_components).clear();
         Arc::make_mut(&mut self.trash_components).clear();
-        Arc::make_mut(&mut self.selection_components).clear();
+        self.selected.clear();
         Arc::make_mut(&mut self.chrono_components).clear();
 
         self.chrono_counter = 0;
+        self.layers = Arc::default();
+        self.active_layer = LayerId::BASE;
         let widget_flags = self.clear_history(HistoryEntry::default());
 
         self.render_components.clear();
@@ -499,7 +581,7 @@ impl StrokeStore {
 
     fn emit_history_diff(&mut self, target: &HistoryEntry) {
         let is_live_in = |strokes: &SlotMap<StrokeKey, Arc<Stroke>>,
-                          trash: &SecondaryMap<StrokeKey, Arc<TrashComponent>>,
+                          trash: &SecondaryMap<StrokeKey, TrashComponent>,
                           key: StrokeKey| {
             strokes.contains_key(key) && !trash.get(key).is_some_and(|t| t.trashed)
         };
@@ -511,8 +593,11 @@ impl StrokeStore {
                 (true, false) => self.changes.push(StrokeChange::Removed { key }),
                 (false, true) => self.changes.push(StrokeChange::Restored { key }),
                 (true, true) => {
+                    let place = |chrono: &ChronoComponent| (chrono.layer, chrono.drawing_layer);
+                    let moved = self.chrono_components.get(key).map(place)
+                        != target.chrono_components.get(key).map(place);
                     if let Some(new_arc) = target.stroke_components.get(key)
-                        && !Arc::ptr_eq(old_arc, new_arc)
+                        && (moved || !Arc::ptr_eq(old_arc, new_arc))
                     {
                         self.changes.push(StrokeChange::Edited { key });
                     }

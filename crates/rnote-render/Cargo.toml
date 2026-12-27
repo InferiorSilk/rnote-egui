@@ -17,6 +17,7 @@ fontique = { workspace = true }
 kurbo = { workspace = true }
 parley = { workspace = true }
 piet = { workspace = true }
+rayon = { workspace = true }
 resvg = { workspace = true }
 roxmltree = { workspace = true }
 skrifa = { workspace = true }

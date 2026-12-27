@@ -30,6 +30,7 @@ use crate::engine::{EngineView, EngineViewMut};
 use crate::{DrawableOnDoc, WidgetFlags};
 use core::fmt::Display;
 use futures::channel::oneshot;
+use piet::RenderContext;
 use rnote_compose::EventResult;
 use rnote_compose::PenEvent;
 use rnote_compose::penevent::PenProgress;
@@ -264,5 +265,40 @@ impl PenStyle {
             Self::Selector => String::from("pen-selector-symbolic"),
             Self::Tools => String::from("pen-tools-symbolic"),
         }
+    }
+}
+
+/// Shows the size of a tool that would not be seen otherwise, dashed while it is above the paper.
+fn draw_footprint(
+    cx: &mut RenderCx,
+    engine_view: &EngineView,
+    center: kurbo::Point,
+    radius: f64,
+    active: bool,
+) {
+    let bg = engine_view.document.config.background.color;
+    let dark_bg = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) < 0.5;
+    let outline_color = if dark_bg {
+        piet::Color::rgba8(245, 245, 248, 215)
+    } else {
+        piet::Color::rgba8(35, 38, 44, 200)
+    };
+    let fill_color = match (dark_bg, active) {
+        (true, true) => piet::Color::rgba8(255, 255, 255, 36),
+        (true, false) => piet::Color::rgba8(255, 255, 255, 16),
+        (false, true) => piet::Color::rgba8(20, 22, 26, 28),
+        (false, false) => piet::Color::rgba8(20, 22, 26, 12),
+    };
+    let zoom = engine_view.camera.total_zoom();
+    let outline_width = 1.5 / zoom;
+
+    cx.fill(kurbo::Circle::new(center, radius), &fill_color);
+    let ring = kurbo::Circle::new(center, (radius - outline_width * 0.5).max(0.5));
+    if active {
+        cx.stroke(ring, &outline_color, outline_width);
+    } else {
+        let mut style = piet::StrokeStyle::new();
+        style.set_dash_pattern([4.0 / zoom, 3.0 / zoom]);
+        cx.stroke_styled(ring, &outline_color, outline_width, &style);
     }
 }

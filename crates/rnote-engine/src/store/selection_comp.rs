@@ -5,44 +5,21 @@ use crate::strokes::Stroke;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rnote_compose::shapes::Shapeable;
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(default, rename = "selection_component")]
-pub struct SelectionComponent {
-    #[serde(default, rename = "selected")]
-    pub selected: bool,
-}
-
-impl Default for SelectionComponent {
-    fn default() -> Self {
-        Self { selected: false }
-    }
-}
 
 /// Systems that are related to selecting.
 impl StrokeStore {
-    /// Rebuild the slotmap with empty selection components with the keys returned from the stroke components.
-    pub(crate) fn rebuild_selection_components_slotmap(&mut self) {
-        self.selection_components = Arc::new(slotmap::SecondaryMap::new());
-        self.stroke_components.keys().for_each(|key| {
-            Arc::make_mut(&mut self.selection_components)
-                .insert(key, Arc::new(SelectionComponent::default()));
-        });
-    }
-
     /// Ability if selecting is supported.
     #[allow(unused)]
     pub(crate) fn can_select(&self, key: StrokeKey) -> bool {
-        self.selection_components.get(key).is_some()
+        self.stroke_components.contains_key(key)
             && self.layer(key) != Some(super::chrono_comp::StrokeLayer::Document)
+            && self.can_edit(key)
     }
 
     pub(crate) fn selected(&self, key: StrokeKey) -> Option<bool> {
-        self.selection_components
-            .get(key)
-            .map(|selection_comp| selection_comp.selected)
+        self.stroke_components
+            .contains_key(key)
+            .then(|| self.selected.contains(&key))
     }
 
     /// Set if the stroke is currently selected.
@@ -50,14 +27,15 @@ impl StrokeStore {
         if selected && !self.can_select(key) {
             return;
         }
-        if let Some(selection_comp) = Arc::make_mut(&mut self.selection_components)
-            .get_mut(key)
-            .map(Arc::make_mut)
-        {
-            selection_comp.selected = selected;
-
-            self.update_chrono_to_last(key);
+        if !self.stroke_components.contains_key(key) {
+            return;
         }
+        if selected {
+            self.selected.insert(key);
+        } else {
+            self.selected.remove(&key);
+        }
+        self.update_chrono_to_last(key);
     }
 
     pub(crate) fn set_selected_keys(&mut self, keys: &[StrokeKey], selected: bool) {
@@ -67,11 +45,10 @@ impl StrokeStore {
     }
 
     pub(crate) fn selection_keys_unordered(&self) -> Vec<StrokeKey> {
-        self.stroke_components
-            .keys()
-            .filter(|&key| {
-                !(self.trashed(key).unwrap_or(false)) && (self.selected(key).unwrap_or(false))
-            })
+        self.selected
+            .iter()
+            .copied()
+            .filter(|&key| !self.trashed(key).unwrap_or(false))
             .collect()
     }
 
@@ -106,15 +83,7 @@ impl StrokeStore {
                     self.insert_stroke((**self.stroke_components.get(old_key)?).clone(), None);
                 self.set_selected(new_key, true);
 
-                // duplicate and insert the render images of the old stroke to avoid flickering
-                if let Some(render_comp) = self.render_components.get(old_key).cloned()
-                    && matches!(
-                        render_comp.state,
-                        RenderCompState::ForViewport(_) | RenderCompState::Complete
-                    )
-                {
-                    self.render_components.insert(new_key, render_comp);
-                }
+                self.copy_rendering(old_key, new_key);
                 Some(new_key)
             })
             .collect::<Vec<StrokeKey>>();
@@ -124,6 +93,18 @@ impl StrokeStore {
         self.translate_strokes_images(&new_selected, Stroke::IMPORT_OFFSET_DEFAULT);
 
         new_selected
+    }
+
+    /// Shows the images of the stroke for its copy as well, which would flicker otherwise.
+    pub(super) fn copy_rendering(&mut self, from: StrokeKey, to: StrokeKey) {
+        if let Some(render_comp) = self.render_components.get(from).cloned()
+            && matches!(
+                render_comp.state,
+                RenderCompState::ForViewport(_) | RenderCompState::Complete
+            )
+        {
+            self.render_components.insert(to, render_comp);
+        }
     }
 
     /// Return the thumbnail keys in the order that they should be rendered.
@@ -137,7 +118,7 @@ impl StrokeStore {
         let keys: Vec<(StrokeKey, Aabb)> = self
             .key_tree
             .iter()
-            .filter(|(key, _)| !(self.trashed(*key).unwrap_or(false)))
+            .filter(|(key, _)| !(self.trashed(*key).unwrap_or(false)) && self.is_shown(*key))
             .collect();
         if keys.is_empty() {
             return (Vec::new(), None);

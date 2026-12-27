@@ -8,12 +8,12 @@ pub use rnote_compose::constraints::ConstraintRatio;
 pub use rnote_compose::penevent::ShortcutKey;
 pub use rnote_compose::style::PressureCurve;
 pub use rnote_compose::style::rough::roughoptions::FillStyle;
-pub use rnote_compose::style::smooth::{LineCap, LineStyle};
-pub use rnote_compose::style::textured::{TexturedDotsDistribution, TexturedOptions};
+pub use rnote_compose::style::smooth::{LineCap, LineStyle, Nib, SmoothOptions};
+pub use rnote_compose::style::textured::{Medium, TexturedDotsDistribution, TexturedOptions};
 pub use rnote_compose::{Color, SplitOrder};
 pub use rnote_engine::document::background::PatternStyle;
 pub use rnote_engine::document::format::{MeasureUnit, Orientation, PredefinedFormat};
-pub use rnote_engine::document::{DocumentConfig, Format, Layout};
+pub use rnote_engine::document::{DocumentConfig, Format, Layout, Paper};
 pub use rnote_engine::engine::EngineConfig;
 pub use rnote_engine::engine::export::{
     DocExportFormat, DocExportPrefs, DocPagesExportFormat, DocPagesExportPrefs,
@@ -63,6 +63,10 @@ pub fn pen_colors(config: &PensConfig, pen: PenStyle) -> Option<(Color, Color)> 
                     config.brush_config.solid_options.fill_color,
                 ),
                 BrushStyle::Textured => (config.brush_config.textured_options.stroke_color, None),
+                brush => (
+                    config.brush_config.style_for(brush.paint()).stroke_color(),
+                    None,
+                ),
             };
             Some((
                 stroke.unwrap_or(Color::BLACK),
@@ -105,6 +109,7 @@ mod tests {
             (BrushStyle::Solid, Color::BLACK),
             (BrushStyle::Marker, yellow),
             (BrushStyle::Textured, Color::WHITE),
+            (BrushStyle::Calligraphy, yellow),
         ] {
             config.brush_config.style = style;
             config.set_pen_colors(PenStyle::Brush, color, Color::TRANSPARENT);
@@ -114,10 +119,42 @@ mod tests {
             (BrushStyle::Marker, yellow),
             (BrushStyle::Solid, Color::BLACK),
             (BrushStyle::Textured, Color::WHITE),
+            (BrushStyle::Calligraphy, yellow),
         ] {
             restored.brush_config.style = style;
             assert_eq!(pen_colors(&restored, PenStyle::Brush).unwrap().0, color);
         }
+    }
+
+    #[test]
+    fn unused_brushes_take_over_the_color() {
+        let mut config = BrushConfig::default();
+        let red = Color::new(1., 0., 0., 1.);
+        config.solid_options.stroke_color = Some(red);
+        config.select(BrushStyle::Chalk);
+        assert_eq!(config.style_for_current_options().stroke_color(), Some(red));
+
+        let style = config.library_style_mut().unwrap();
+        style.set_stroke_color(Color::WHITE);
+        style.set_stroke_width(33.);
+        config.select(BrushStyle::Solid);
+        config.select(BrushStyle::Chalk);
+        let restored: BrushConfig = serde_json::from_value(snapshot(&config)).unwrap();
+        let chalk = restored.style_for(BrushStyle::Chalk);
+        assert_eq!(chalk.stroke_color(), Some(Color::WHITE));
+        assert_eq!(chalk.stroke_width(), 33.);
+    }
+
+    #[test]
+    fn water_has_no_color_but_the_paint_below_can_be_chosen() {
+        let mut config = PensConfig::default();
+        let red = Color::new(1., 0., 0., 1.);
+        config.brush_config.select(BrushStyle::Water);
+        config.set_pen_colors(PenStyle::Brush, red, Color::TRANSPARENT);
+        let water = config.brush_config.style_for_current_options();
+        assert_eq!(water.stroke_color(), Some(Color::TRANSPARENT));
+        config.brush_config.select(BrushStyle::Watercolor);
+        assert_eq!(pen_colors(&config, PenStyle::Brush).unwrap().0, red);
     }
 
     #[test]

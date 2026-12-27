@@ -18,11 +18,14 @@ impl TextureId {
 }
 
 /// Immutable RGBA8 premultiplied pixel buffer.
+///
+/// `pixels` holds the `mip_levels` levels one after the other, the largest first.
 #[derive(Clone)]
 pub struct Texture {
     pub id: TextureId,
     pub width: u32,
     pub height: u32,
+    pub mip_levels: u32,
     pub pixels: Arc<[u8]>,
 }
 
@@ -43,8 +46,47 @@ impl Texture {
             id: TextureId::next(),
             width,
             height,
+            mip_levels: 1,
             pixels,
         }
+    }
+
+    /// A square texture with all its smaller levels, for [Command::Paper]. `size` must be a power of two.
+    pub fn mipmapped(size: u32, mut pixels: Vec<u8>) -> Self {
+        assert!(size.is_power_of_two() && pixels.len() == size as usize * size as usize * 4);
+        let (mut start, mut side) = (0, size as usize);
+        while side > 1 {
+            let row = side * 4;
+            let level = start;
+            start = pixels.len();
+            for i in 0..(side / 2).pow(2) {
+                let first = level + (i / (side / 2) * 2) * row + (i % (side / 2)) * 8;
+                for c in first..first + 4 {
+                    let sum: u32 = [c, c + 4, c + row, c + row + 4]
+                        .map(|j| u32::from(pixels[j]))
+                        .iter()
+                        .sum();
+                    pixels.push(((sum + 2) / 4) as u8);
+                }
+            }
+            side /= 2;
+        }
+        Self {
+            id: TextureId::next(),
+            width: size,
+            height: size,
+            mip_levels: size.ilog2() + 1,
+            pixels: pixels.into(),
+        }
+    }
+
+    /// The width, height and pixels of a level.
+    pub fn level(&self, level: u32) -> (u32, u32, &[u8]) {
+        let size = |level: u32| ((self.width >> level).max(1), (self.height >> level).max(1));
+        let bytes = |level| size(level).0 as usize * size(level).1 as usize * 4;
+        let start: usize = (0..level).map(bytes).sum();
+        let (width, height) = size(level);
+        (width, height, &self.pixels[start..start + bytes(level)])
     }
 }
 
@@ -69,6 +111,19 @@ pub enum Command {
         rect: Rect,
         transform: Affine,
         blend: Blend,
+    },
+    /// Lays paper over everything drawn so far, repeating the [mipmapped](Texture::mipmapped)
+    /// `texture` over `rect`, as squares with sides of `tile` starting at the origin. `transform`
+    /// is applied last.
+    ///
+    /// The channels of the texture are hollows, highlights and the hairs in dark paint. Expects
+    /// opaque colors below and to be the only paper of a frame.
+    Paper {
+        texture: Texture,
+        tile: f64,
+        strength: f32,
+        rect: Rect,
+        transform: Affine,
     },
     Fill {
         rect: Rect,

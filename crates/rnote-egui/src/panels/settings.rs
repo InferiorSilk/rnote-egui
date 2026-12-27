@@ -1,12 +1,16 @@
 //! Settings panel: general application settings, page format, document, button shortcuts and pen modes.
 
 use super::actions::Action;
+use super::artistmode::ArtistMode;
+use super::documentpresets::{self, DocumentPreset};
 use super::form;
 use super::model::*;
+use super::penssidebar::gestures_group;
 use crate::models::{ModelId, Status};
 use crate::widgets::choice::{self, Choice};
 use crate::widgets::i18n::{tr, trc};
 use crate::widgets::iconpicker;
+use crate::widgets::paperpicker;
 use crate::widgets::unitentry;
 use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
@@ -145,6 +149,7 @@ impl Default for AppSettings {
 #[serde(default)]
 pub struct RecognizerSettings {
     pub enabled: bool,
+    /// Empty for the one built into Rnote, if there is one.
     pub program: PathBuf,
     /// The languages a text recognizer is to expect. Any if empty.
     pub languages: Vec<Language>,
@@ -218,8 +223,12 @@ impl Language {
 }
 
 impl RecognizerSettings {
-    pub fn available(&self) -> bool {
-        self.enabled && self.program.is_file()
+    pub fn available(&self, model: ModelId) -> bool {
+        self.enabled && (self.program.is_file() || self.is_built_in(model))
+    }
+
+    fn is_built_in(&self, model: ModelId) -> bool {
+        model.built_in() && self.program.as_os_str().is_empty()
     }
 }
 
@@ -235,6 +244,28 @@ pub struct FormatEditor {
 impl FormatEditor {
     pub fn revert(&mut self, format: Format) {
         self.format = format;
+        // Documents store dimensions in pixels, sometimes rounded to a whole pixel.
+        self.predefined = PredefinedFormat::ALL
+            .iter()
+            .copied()
+            .find(|preset| {
+                preset.size_mm(format.orientation()).is_some_and(|mm| {
+                    let px = mm * (format.dpi() / 25.4);
+                    (px - format.size()).abs().max_element() <= 0.51
+                })
+            })
+            .unwrap_or(PredefinedFormat::Custom);
+        if self.predefined != PredefinedFormat::Custom {
+            self.width_unit = MeasureUnit::Mm;
+            self.height_unit = MeasureUnit::Mm;
+        }
+    }
+
+    fn apply_to(&self, format: &mut Format) {
+        // Only dimensions are staged. Page guides are edited live.
+        format.set_dpi(self.format.dpi());
+        format.set_width(self.format.width());
+        format.set_height(self.format.height());
     }
 
     fn set_predefined(&mut self, predefined: PredefinedFormat) {
@@ -275,8 +306,55 @@ impl FormatEditor {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum SettingsSection {
+    #[default]
+    App,
+    Brushes,
+    Page,
+    Pen,
+    Recognition,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 5] = [
+        Self::App,
+        Self::Brushes,
+        Self::Page,
+        Self::Pen,
+        Self::Recognition,
+    ];
+
+    fn navigation(&mut self, ui: &mut Ui) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(8, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    let padding = (5. + (ui.available_width() - 280.) / 12.).clamp(4., 15.);
+                    ui.spacing_mut().button_padding = egui::vec2(padding, 6.);
+                    for section in Self::ALL {
+                        let (label, hint) = match section {
+                            Self::App => (tr("App"), tr("Autosave, canvas and cursors")),
+                            Self::Brushes => (tr("Brushes"), tr("Notes, artist mode and colors")),
+                            Self::Page => (tr("Page"), tr("Paper, patterns, layout and size")),
+                            Self::Pen => (tr("Pen"), tr("Stylus, gestures and shortcuts")),
+                            Self::Recognition => {
+                                (tr("Text & Math"), tr("Handwriting and formula recognition"))
+                            }
+                        };
+                        ui.selectable_value(self, section, label)
+                            .on_hover_text(hint);
+                    }
+                });
+            });
+        ui.separator();
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SettingsPanel {
+    section: SettingsSection,
     pub format_editor: FormatEditor,
     pub pattern_width_unit: MeasureUnit,
     pub pattern_height_unit: MeasureUnit,
@@ -285,8 +363,10 @@ pub struct SettingsPanel {
 /// What the settings panel edits.
 pub struct SettingsTarget<'a> {
     pub app: &'a mut AppSettings,
+    pub artist_mode: &'a mut ArtistMode,
     pub engine: &'a mut EngineConfig,
     pub document: &'a mut DocumentConfig,
+    pub document_presets: &'a mut Vec<DocumentPreset>,
     pub palette: &'a mut Vec<egui::Color32>,
     pub formula: &'a mut RecognizerSettings,
     pub text: &'a mut RecognizerSettings,
@@ -296,42 +376,70 @@ pub struct SettingsTarget<'a> {
 
 impl SettingsPanel {
     pub fn show(&mut self, ui: &mut Ui, target: SettingsTarget<'_>, actions: &mut Vec<Action>) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    general_group(ui, target.app, &mut target.engine.optimize_epd);
-                    recognizer_group(
-                        ui,
-                        [
-                            &tr("Formula Recognition"),
-                            &tr("Handwriting to LaTeX"),
-                            &tr("Offer to convert selected handwriting to a formula"),
-                        ],
-                        target.formula,
-                        Some(ModelId::Formula),
-                        None,
-                        actions,
-                    );
-                    recognizer_group(
-                        ui,
-                        [
-                            &tr("Text Recognition"),
-                            &tr("Handwriting to Text"),
-                            &tr("Offer to convert selected handwriting to typed text"),
-                        ],
-                        target.text,
-                        Some(ModelId::Text),
-                        Some(target.handwriting_samples),
-                        actions,
-                    );
-                    palette_group(ui, target.palette);
-                    self.format_group(ui, target.document, actions);
-                    self.document_group(ui, target.document, actions);
-                    shortcuts_group(ui, &mut target.engine.pens_config);
-                    pen_modes_group(ui, &mut target.engine.pens_config);
-                });
-        });
+        self.section.navigation(ui);
+        egui::ScrollArea::vertical()
+            .id_salt(("settings", self.section))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.section {
+                            SettingsSection::App => {
+                                general_group(ui, target.app, &mut target.engine.optimize_epd)
+                            }
+                            SettingsSection::Brushes => {
+                                target.artist_mode.settings_group(
+                                    ui,
+                                    &mut target.engine.pens_config.brush_config,
+                                );
+                                palette_group(ui, target.palette);
+                            }
+                            SettingsSection::Page => {
+                                self.document_group(
+                                    ui,
+                                    target.document,
+                                    target.document_presets,
+                                    actions,
+                                );
+                                self.format_group(ui, target.document, actions);
+                            }
+                            SettingsSection::Pen => {
+                                pen_modes_group(ui, &mut target.engine.pens_config);
+                                gestures_group(ui, &mut target.engine.pens_config.brush_config);
+                                shortcuts_group(ui, &mut target.engine.pens_config);
+                            }
+                            SettingsSection::Recognition => {
+                                recognizer_group(
+                                    ui,
+                                    [
+                                        &tr("Formula Recognition"),
+                                        &tr("Handwriting to LaTeX"),
+                                        &tr("Offer to convert selected handwriting to a formula"),
+                                    ],
+                                    target.formula,
+                                    ModelId::Formula,
+                                    None,
+                                    actions,
+                                );
+                                recognizer_group(
+                                    ui,
+                                    [
+                                        &tr("Text Recognition"),
+                                        &tr("Handwriting to Text"),
+                                        &tr("Offer to convert selected handwriting to typed text"),
+                                    ],
+                                    target.text,
+                                    ModelId::Text,
+                                    Some(target.handwriting_samples),
+                                    actions,
+                                );
+                            }
+                        }
+                        ui.add_space(12.);
+                    });
+            });
     }
 
     fn format_group(
@@ -358,18 +466,13 @@ impl SettingsPanel {
             },
             |ui| {
                 let mut predefined = editor.predefined;
-                if form::combo_row(ui, &tr("Format"), &tr("Choose a format"), &mut predefined)
-                    .changed()
-                {
+                if form::combo_row(ui, &tr("Format"), "", &mut predefined).changed() {
                     editor.set_predefined(predefined);
                 }
                 let mut orientation = editor.format.orientation();
-                if form::row(
-                    ui,
-                    &tr("Orientation"),
-                    &tr("Set the format orientation"),
-                    |ui| choice::segmented(ui, &mut orientation),
-                )
+                if form::row(ui, &tr("Orientation"), "", |ui| {
+                    choice::segmented(ui, &mut orientation)
+                })
                 .changed()
                 {
                     editor.set_orientation(orientation);
@@ -377,7 +480,7 @@ impl SettingsPanel {
                 ui.add_enabled_ui(editor.predefined == PredefinedFormat::Custom, |ui| {
                     let dpi = editor.format.dpi();
                     let mut width = editor.format.width();
-                    if form::row(ui, &tr("Width"), &tr("Set the format width"), |ui| {
+                    if form::row(ui, &tr("Width"), "", |ui| {
                         unitentry::unit_entry(
                             ui,
                             "format-width",
@@ -391,7 +494,7 @@ impl SettingsPanel {
                         editor.format.set_width(width);
                     }
                     let mut height = editor.format.height();
-                    if form::row(ui, &tr("Height"), &tr("Set the format height"), |ui| {
+                    if form::row(ui, &tr("Height"), "", |ui| {
                         unitentry::unit_entry(
                             ui,
                             "format-height",
@@ -408,8 +511,8 @@ impl SettingsPanel {
                 let mut dpi = editor.format.dpi();
                 if form::spin_row(
                     ui,
-                    &tr("Dpi"),
-                    &tr("Set the Dpi (dots per inch). Defaults to 96."),
+                    &tr("DPI"),
+                    &tr("Dots per inch, default 96"),
                     &mut dpi,
                     Format::DPI_MIN..=Format::DPI_MAX,
                     1.0,
@@ -424,7 +527,7 @@ impl SettingsPanel {
                         editor.revert(document.format);
                     }
                     if ui.button(tr("Apply")).clicked() {
-                        document.format = editor.format;
+                        editor.apply_to(&mut document.format);
                     }
                 });
             },
@@ -435,71 +538,60 @@ impl SettingsPanel {
         &mut self,
         ui: &mut Ui,
         document: &mut DocumentConfig,
+        presets: &mut Vec<DocumentPreset>,
         actions: &mut Vec<Action>,
     ) {
         let mut header_action = None;
+        let current = document.clone();
+        let mut picked = None;
         form::group_with_header(
             ui,
             &tr("Document"),
             |ui| {
-                if crate::widgets::icons::button(ui, "restore-symbolic", &tr("Restore From Preset"))
-                    .clicked()
-                {
+                let restore = tr("Restore the settings of new documents");
+                if crate::widgets::icons::button(ui, "restore-symbolic", &restore).clicked() {
                     header_action = Some(Action::DocRestorePreset);
                 }
-                if crate::widgets::icons::button(ui, "save-symbolic", &tr("Save as Preset"))
-                    .clicked()
-                {
+                let save = tr("Use these settings for new documents");
+                if crate::widgets::icons::button(ui, "save-symbolic", &save).clicked() {
                     header_action = Some(Action::DocSavePreset);
                 }
+                picked = documentpresets::menu(ui, presets, &current);
             },
             |ui| {
                 form::combo_row(ui, &tr("Document Layout"), "", &mut document.layout);
-                let format = &mut document.format;
-                form::switch_row(
-                    ui,
-                    &tr("Show Format Borders"),
-                    &tr("Set whether the format borders are shown"),
-                    &mut format.show_borders,
-                );
-                form::color_row(
-                    ui,
-                    &tr("Format Border Color"),
-                    &tr("Set the format border color"),
-                    &mut format.border_color,
-                );
-                form::switch_row(
-                    ui,
-                    &tr("Show Origin Indicator"),
-                    &tr("Set whether the document origin indicator is shown"),
-                    &mut format.show_origin_indicator,
-                );
-                let dpi = format.dpi();
+                let dpi = document.format.dpi();
                 let background = &mut document.background;
-                form::color_row(
-                    ui,
-                    &tr("Color"),
-                    &tr("Set the background color"),
-                    &mut background.color,
-                );
-                form::combo_row(
-                    ui,
-                    &tr("Pattern"),
-                    &tr("Choose a background pattern"),
-                    &mut background.pattern,
-                );
-                form::color_row(
-                    ui,
-                    &tr("Pattern Color"),
-                    &tr("Set the background pattern color"),
-                    &mut background.pattern_color,
-                );
-                let size = &mut background.pattern_size;
-                form::row(
-                    ui,
-                    &tr("Pattern Width"),
-                    &tr("Set the background pattern width"),
-                    |ui| {
+                form::color_row(ui, &tr("Page Color"), "", &mut background.color);
+                form::row(ui, &tr("Paper"), &background.paper.label(), |ui| {
+                    paperpicker::show(
+                        ui,
+                        &mut background.paper,
+                        to_color32(background.color),
+                        background.paper_strength,
+                    )
+                });
+                if background.paper != Paper::None {
+                    let rail = (ui.available_width() - 70.).clamp(72., 208.);
+                    form::row(ui, &tr("Paper Strength"), "", |ui| {
+                        crate::theme::style_slider(ui);
+                        ui.spacing_mut().slider_width = rail;
+                        ui.add(
+                            egui::Slider::new(&mut background.paper_strength, 0.0..=1.0)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                                .custom_parser(|text| {
+                                    let percent = text.trim_end_matches('%').trim();
+                                    percent.parse::<f64>().ok().map(|v| v / 100.0)
+                                }),
+                        )
+                    });
+                }
+                form::combo_row(ui, &tr("Pattern"), "", &mut background.pattern);
+                if background.pattern != PatternStyle::None {
+                    form::color_row(ui, &tr("Pattern Color"), "", &mut background.pattern_color);
+                    let size = &mut background.pattern_size;
+                    form::row(ui, &tr("Pattern Width"), "", |ui| {
                         unitentry::unit_entry(
                             ui,
                             "pattern-width",
@@ -507,13 +599,8 @@ impl SettingsPanel {
                             &mut self.pattern_width_unit,
                             dpi,
                         )
-                    },
-                );
-                form::row(
-                    ui,
-                    &tr("Pattern Height"),
-                    &tr("Set the background pattern height"),
-                    |ui| {
+                    });
+                    form::row(ui, &tr("Pattern Height"), "", |ui| {
                         unitentry::unit_entry(
                             ui,
                             "pattern-height",
@@ -521,8 +608,8 @@ impl SettingsPanel {
                             &mut self.pattern_height_unit,
                             dpi,
                         )
-                    },
-                );
+                    });
+                }
                 form::row(
                     ui,
                     &tr("Invert Color Brightness"),
@@ -535,6 +622,23 @@ impl SettingsPanel {
                 );
             },
         );
+        form::group(ui, &tr("Page Guides"), |ui| {
+            let format = &mut document.format;
+            form::switch_row(ui, &tr("Page Borders"), "", &mut format.show_borders);
+            if format.show_borders {
+                form::color_row(ui, &tr("Border Color"), "", &mut format.border_color);
+            }
+            form::switch_row(
+                ui,
+                &tr("Origin Indicator"),
+                "",
+                &mut format.show_origin_indicator,
+            );
+        });
+        if let Some(picked) = picked {
+            // A paper preset keeps the page size, including any pending format edits.
+            *document = picked;
+        }
         if let Some(action) = header_action {
             actions.push(action);
         }
@@ -542,61 +646,45 @@ impl SettingsPanel {
 }
 
 fn general_group(ui: &mut Ui, app: &mut AppSettings, optimize_epd: &mut bool) {
-    form::group(ui, &tr("General"), |ui| {
+    form::group(ui, &tr("Saving"), |ui| {
         form::switch_row(
             ui,
             &tr("Autosave"),
-            &tr("Enable or disable autosave for documents and drafts"),
+            &tr("Save documents and drafts automatically"),
             &mut app.autosave,
         );
         ui.add_enabled_ui(app.autosave, |ui| {
             form::spin_row(
                 ui,
-                &tr("Autosave Interval (secs)"),
-                &tr("Set the autosave interval in seconds"),
+                &tr("Interval (seconds)"),
+                "",
                 &mut app.autosave_interval_secs,
                 5..=9999,
                 1.0,
                 0,
             );
         });
-        form::switch_row(
-            ui,
-            &tr("Show Scrollbars"),
-            &tr("Set whether the scrollbars on the canvas are shown"),
-            &mut app.show_scrollbars,
-        );
-        form::switch_row(
-            ui,
-            &tr("Optimize for E-Paper Displays"),
-            &tr("Changes certain UI elements and modifies behaviour"),
-            optimize_epd,
-        );
+    });
+    form::group(ui, &tr("Canvas"), |ui| {
+        form::switch_row(ui, &tr("Show Scrollbars"), "", &mut app.show_scrollbars);
+        form::switch_row(ui, &tr("Optimize for E-Paper Displays"), "", optimize_epd);
         form::switch_row(
             ui,
             &tr("Inertial Touch Scrolling"),
-            &tr("Set whether touch scrolling on the canvas is inertial."),
+            &tr("Keep scrolling after lifting your finger"),
             &mut app.inertial_scrolling,
         );
-        cursor_row(
-            ui,
-            &tr("Regular Cursor"),
-            &tr("Set the regular cursor"),
-            &mut app.regular_cursor,
-        );
+    });
+    form::group(ui, &tr("Cursors"), |ui| {
+        cursor_row(ui, &tr("Regular Cursor"), "", &mut app.regular_cursor);
         form::switch_row(
             ui,
             &tr("Show Drawing Cursor"),
-            &tr("Set whether the drawing cursor is visible"),
+            "",
             &mut app.show_drawing_cursor,
         );
         ui.add_enabled_ui(app.show_drawing_cursor, |ui| {
-            cursor_row(
-                ui,
-                &tr("Drawing Cursor"),
-                &tr("Set the drawing cursor"),
-                &mut app.drawing_cursor,
-            );
+            cursor_row(ui, &tr("Drawing Cursor"), "", &mut app.drawing_cursor);
         });
         form::switch_row(
             ui,
@@ -613,7 +701,7 @@ fn recognizer_group(
     ui: &mut Ui,
     names: [&str; 3],
     recognizer: &mut RecognizerSettings,
-    model: Option<ModelId>,
+    model: ModelId,
     handwriting_samples: Option<usize>,
     actions: &mut Vec<Action>,
 ) {
@@ -621,15 +709,27 @@ fn recognizer_group(
     form::group(ui, title, |ui| {
         if form::switch_row(ui, label, description, &mut recognizer.enabled).changed()
             && recognizer.enabled
-            && let Some(model) = model
+            && !model.installed()
         {
-            crate::models::download(model, ui.ctx());
+            actions.push(Action::DownloadModel(model));
+        }
+        if model_row(ui, model, actions) && model.built_in() {
+            recognizer.enabled = true;
+            recognizer.program = PathBuf::new();
         }
         ui.add_enabled_ui(recognizer.enabled, |ui| {
             ui.label(tr("Recognizer Program"));
             let mut path = recognizer.program.display().to_string();
             if ui
-                .add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
+                .add(
+                    egui::TextEdit::singleline(&mut path)
+                        .hint_text(if model.built_in() {
+                            tr("Built Into Rnote")
+                        } else {
+                            String::new()
+                        })
+                        .desired_width(f32::INFINITY),
+                )
                 .changed()
             {
                 recognizer.program = path.into();
@@ -639,7 +739,7 @@ fn recognizer_group(
             {
                 recognizer.program = program;
             }
-            if recognizer.enabled && !recognizer.available() {
+            if recognizer.enabled && !recognizer.available(model) {
                 ui.label(
                     egui::RichText::new(tr("No program found at this path"))
                         .weak()
@@ -651,10 +751,9 @@ fn recognizer_group(
                         .small(),
                 );
             }
-            if let Some(model) = model {
-                model_row(ui, model, actions);
+            if !recognizer.is_built_in(model) {
+                device_row(ui, recognizer);
             }
-            device_row(ui, recognizer);
             if let Some(samples) = handwriting_samples {
                 languages_row(ui, &mut recognizer.languages);
                 handwriting_rows(ui, samples, actions);
@@ -675,7 +774,7 @@ fn handwriting_rows(ui: &mut Ui, samples: usize, actions: &mut Vec<Action>) {
             }
         },
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(format!("{samples} {}", tr("samples saved")));
         if ui.button(tr("Export…")).clicked() {
             actions.push(Action::ExportHandwriting);
@@ -811,16 +910,11 @@ fn palette_group(ui: &mut Ui, palette: &mut Vec<egui::Color32>) {
             palette.remove(idx);
         }
 
-        form::row(
-            ui,
-            &tr("Reset Color Palette"),
-            &tr("Restore the default palette colors"),
-            |ui| {
-                if ui.button(tr("Reset")).clicked() {
-                    *palette = crate::widgets::colorpicker::ColorPicker::DEFAULT_SETTERS.to_vec();
-                }
-            },
-        );
+        form::row(ui, &tr("Default Colors"), "", |ui| {
+            if ui.button(tr("Reset")).clicked() {
+                *palette = crate::widgets::colorpicker::ColorPicker::DEFAULT_SETTERS.to_vec();
+            }
+        });
     });
 }
 
@@ -873,7 +967,7 @@ fn shortcuts_group(ui: &mut Ui, pens: &mut PensConfig) {
                             crate::widgets::icons::SIZE_LARGE,
                         ));
                     }
-                    ui.add(egui::Label::new(key.label()).truncate());
+                    ui.add(egui::Label::new(key.label()).wrap());
                 });
                 ui.columns(2, |cols| {
                     let w = (cols[0].available_width() - 4.0).max(80.0);
@@ -886,19 +980,13 @@ fn shortcuts_group(ui: &mut Ui, pens: &mut PensConfig) {
 }
 
 fn pen_modes_group(ui: &mut Ui, pens: &mut PensConfig) {
-    form::group(ui, &tr("Stylus pen modes"), |ui| {
-        form::row(
-            ui,
-            &tr("Tool for the pen action"),
-            &tr("Set/lock the action for the pen"),
-            |ui| choice::combo(ui, "pen-mode-pen", &mut pens.pen_mode_pen_style),
-        );
-        form::row(
-            ui,
-            &tr("Tool for the eraser action"),
-            &tr("Set/lock the action for the eraser"),
-            |ui| choice::combo(ui, "pen-mode-eraser", &mut pens.pen_mode_eraser_style),
-        );
+    form::group(ui, &tr("Stylus Modes"), |ui| {
+        form::row(ui, &tr("Pen Tip"), "", |ui| {
+            choice::combo(ui, "pen-mode-pen", &mut pens.pen_mode_pen_style)
+        });
+        form::row(ui, &tr("Eraser Tip"), "", |ui| {
+            choice::combo(ui, "pen-mode-eraser", &mut pens.pen_mode_eraser_style)
+        });
     });
 }
 
@@ -938,6 +1026,88 @@ mod tests {
     }
 
     #[test]
+    fn switching_documents_and_reverting_restore_the_actual_page_size() {
+        let mut editor = editor();
+        editor.set_predefined(PredefinedFormat::A4);
+        editor.set_orientation(Orientation::Landscape);
+        editor.set_dpi(192.);
+        let a4 = editor.format;
+        editor.set_predefined(PredefinedFormat::A5);
+        editor.revert(a4);
+        assert_eq!(editor.predefined, PredefinedFormat::A4);
+        let mut custom = a4;
+        custom.set_width(850.);
+        editor.revert(custom);
+        assert_eq!(editor.predefined, PredefinedFormat::Custom);
+        editor.revert(Format::default());
+        assert_eq!(editor.predefined, PredefinedFormat::A3);
+    }
+
+    #[test]
+    fn applying_page_dimensions_keeps_the_live_guide_settings() {
+        let mut editor = editor();
+        editor.set_predefined(PredefinedFormat::A5);
+        let mut format = Format::default();
+        format.show_borders = false;
+        format.show_origin_indicator = false;
+        format.border_color = Color::BLACK;
+        editor.apply_to(&mut format);
+        assert_eq!(format.size(), editor.format.size());
+        assert!(!format.show_borders && !format.show_origin_indicator);
+        assert_eq!(format.border_color, Color::BLACK);
+    }
+
+    #[test]
+    fn every_settings_section_fits_the_sidebar_with_paper_enabled() {
+        for width in [300., 340., 510.] {
+            let ctx = egui::Context::default();
+            crate::widgets::icons::install(&ctx);
+            crate::theme::install(&ctx, crate::theme::ColorScheme::Light);
+            let mut document = DocumentConfig::default();
+            document.background.paper = Paper::ColdPress;
+            document.background.paper_strength = 1.;
+            let mut panel = SettingsPanel::default();
+            panel.format_editor.revert(document.format);
+            let mut engine = EngineConfig::default();
+            let mut mode = ArtistMode::default();
+            let mut colors = crate::widgets::colorpicker::ColorPicker::DEFAULT_SETTERS.to_vec();
+            for section in SettingsSection::ALL {
+                panel.section = section;
+                let mut used = 0.;
+                for _ in 0..4 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 500.),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        panel.show(
+                            ui,
+                            SettingsTarget {
+                                app: &mut AppSettings::default(),
+                                artist_mode: &mut mode,
+                                engine: &mut engine,
+                                document: &mut document,
+                                document_presets: &mut vec![],
+                                palette: &mut colors,
+                                formula: &mut RecognizerSettings::default(),
+                                text: &mut RecognizerSettings::default(),
+                                handwriting_samples: 0,
+                            },
+                            &mut vec![],
+                        );
+                        used = ui.min_rect().width();
+                    });
+                    output.textures_delta.clear();
+                }
+                assert!(used <= width + 1., "{section:?} needs {used} at {width}");
+            }
+        }
+    }
+
+    #[test]
     fn cursor_icons_exist() {
         for cursor in Cursor::ALL {
             assert!(crate::widgets::icons::exists(cursor.name()));
@@ -946,22 +1116,25 @@ mod tests {
 }
 
 /// Offers to download the model a recognizer program loads, and credits its authors.
-fn model_row(ui: &mut Ui, model: ModelId, actions: &mut Vec<Action>) {
+/// Returns whether the download was asked for.
+fn model_row(ui: &mut Ui, model: ModelId, actions: &mut Vec<Action>) -> bool {
     let status = model.status();
-    ui.horizontal(|ui| {
+    let download = {
         let (label, enabled) = match status {
             Status::Installed => (tr("Model Installed, Download Again"), true),
             Status::Downloading => (tr("Downloading…"), false),
             Status::Idle | Status::Failed(_) => (tr("Download Model"), true),
         };
-        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-            actions.push(Action::DownloadModel(model));
-        }
-    });
+        ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    };
+    if download {
+        actions.push(Action::DownloadModel(model));
+    }
     if let Status::Failed(error) = status {
         ui.label(egui::RichText::new(error).weak());
     }
     ui.label(egui::RichText::new(model.credit()).weak().small());
+    download
 }
 
 /// Offers the devices the recognizer program says the machine has, which are only known once it answered.

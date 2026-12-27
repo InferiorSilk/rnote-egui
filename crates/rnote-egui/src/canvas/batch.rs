@@ -17,6 +17,7 @@ pub struct Vertex {
 pub enum Source {
     Solid,
     Texture(TextureId),
+    Paper(TextureId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +55,7 @@ pub fn build(frame: &Frame, mapping: &SurfaceMapping, base_clip_px: Rect) -> Bat
                 let to_clip = clip_from_surface * *transform;
                 batch.push_quad(
                     *rect,
+                    QUAD_UVS,
                     to_clip,
                     WHITE,
                     *blend,
@@ -70,10 +72,29 @@ pub fn build(frame: &Frame, mapping: &SurfaceMapping, base_clip_px: Rect) -> Bat
                 let to_clip = clip_from_surface * *transform;
                 batch.push_quad(
                     *rect,
+                    QUAD_UVS,
                     to_clip,
                     color.0,
                     Blend::SourceOver,
                     Source::Solid,
+                    scissor,
+                );
+            }
+            Command::Paper {
+                texture,
+                tile,
+                strength,
+                rect,
+                transform,
+            } => {
+                let scissor = ScissorRect::from_px(clips.current(), mapping.screen_px());
+                batch.push_quad(
+                    *rect,
+                    tile_uvs(*rect, *tile),
+                    clip_from_surface * *transform,
+                    [*strength; 4],
+                    Blend::SourceOver,
+                    Source::Paper(texture.id),
                     scissor,
                 );
             }
@@ -84,10 +105,29 @@ pub fn build(frame: &Frame, mapping: &SurfaceMapping, base_clip_px: Rect) -> Bat
     batch
 }
 
+/// Counted from the tile `rect` starts in, as `f32` has too few digits for positions far from the origin.
+fn tile_uvs(rect: Rect, tile: f64) -> [[f32; 2]; 4] {
+    let (x0, y0) = (rect.x0 / tile, rect.y0 / tile);
+    let uv = |x: f64, y: f64| {
+        [
+            (x / tile - x0.floor()) as f32,
+            (y / tile - y0.floor()) as f32,
+        ]
+    };
+    [
+        uv(rect.x0, rect.y0),
+        uv(rect.x1, rect.y0),
+        uv(rect.x1, rect.y1),
+        uv(rect.x0, rect.y1),
+    ]
+}
+
 impl Batch {
+    #[allow(clippy::too_many_arguments)]
     fn push_quad(
         &mut self,
         rect: Rect,
+        uvs: [[f32; 2]; 4],
         transform: Affine,
         color: [f32; 4],
         blend: Blend,
@@ -101,7 +141,7 @@ impl Batch {
         let start = self.vertices.len() as u32;
         self.vertices.extend([0, 1, 2, 0, 2, 3].map(|i| Vertex {
             pos: [corners[i].x as f32, corners[i].y as f32],
-            uv: QUAD_UVS[i],
+            uv: uvs[i],
             color,
         }));
         let end = self.vertices.len() as u32;
@@ -204,6 +244,37 @@ mod tests {
             height: 10,
         };
         assert_eq!(scissors, vec![whole, inner, whole]);
+    }
+
+    #[test]
+    fn tiles_stay_in_place_when_the_visible_rect_moves() {
+        let paper = Texture::mipmapped(2, vec![0; 16]);
+        let uv_at = |rect: Rect, at: Point| {
+            let frame = Frame {
+                commands: vec![Command::Paper {
+                    texture: paper.clone(),
+                    tile: 512.0,
+                    strength: 0.5,
+                    rect,
+                    transform: Affine::IDENTITY,
+                }],
+            };
+            let vertices = build(&frame, &mapping(), full()).vertices;
+            assert_eq!(vertices[0].color, [0.5; 4]);
+            let (start, end) = (vertices[0].uv, vertices[2].uv);
+            let along = |a: f32, b: f32, t: f64| f64::from(a) + f64::from(b - a) * t;
+            [
+                along(start[0], end[0], (at.x - rect.x0) / rect.width()),
+                along(start[1], end[1], (at.y - rect.y0) / rect.height()),
+            ]
+            .map(|v| v.rem_euclid(1.0))
+        };
+        let at = Point::new(-1_000_000.0, 700.0);
+        let before = uv_at(Rect::new(-1_000_300.0, 0.0, -999_000.0, 900.0), at);
+        let panned = uv_at(Rect::new(-1_000_013.7, 611.1, -998_713.7, 1511.1), at);
+        for (a, b) in before.iter().zip(panned) {
+            assert!((a - b).abs() < 1e-4, "{before:?} {panned:?}");
+        }
     }
 
     #[test]

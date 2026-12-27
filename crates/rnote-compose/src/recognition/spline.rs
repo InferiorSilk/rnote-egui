@@ -7,13 +7,13 @@ use crate::penpath::PenPath;
 use p2d::math::Vector2;
 
 /// Maximum deviation from the drawn path, relative to its extent.
-const TOLERANCE: f64 = 0.01;
+const TOLERANCE: f64 = 0.016;
 /// Strokes needing more curves than this are scrawls rather than drawings.
 const MAX_SEGMENTS: usize = 12;
 /// Passes of averaging neighbouring samples, to remove hand jitter before fitting.
-const SMOOTHING_PASSES: usize = 3;
+const SMOOTHING_PASSES: usize = 16;
 /// Samples on either side of a point which the tangent there is taken over.
-const TANGENT_WINDOW: usize = 2;
+const TANGENT_WINDOW: usize = 4;
 /// Curves over fewer samples than this are not split further.
 const MIN_SAMPLES: usize = 8;
 const REFINEMENTS: usize = 5;

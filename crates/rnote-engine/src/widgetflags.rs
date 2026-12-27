@@ -24,6 +24,10 @@ pub struct WidgetFlags {
     pub hide_redo: Option<bool>,
     /// Changes whether text input in the UI toolkit should be enabled.
     pub enable_text_input: Option<bool>,
+    /// Is true when an area should have been filled that is not closed.
+    pub fill_open: bool,
+    /// The active layer is hidden or locked, so nothing was changed.
+    pub layer_closed: bool,
 }
 
 impl Default for WidgetFlags {
@@ -40,6 +44,8 @@ impl Default for WidgetFlags {
             hide_undo: None,
             hide_redo: None,
             enable_text_input: None,
+            fill_open: false,
+            layer_closed: false,
         }
     }
 }
@@ -72,5 +78,7 @@ impl std::ops::BitOrAssign for WidgetFlags {
         if rhs.enable_text_input.is_some() {
             self.enable_text_input = rhs.enable_text_input;
         }
+        self.fill_open |= rhs.fill_open;
+        self.layer_closed |= rhs.layer_closed;
     }
 }

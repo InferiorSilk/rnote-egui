@@ -18,7 +18,7 @@ const APP_ID: &str = "com.github.flxzt.rnote";
 pub enum ModelId {
     /// Handwriting to text, trained on BRUSH.
     Text,
-    /// Handwriting to LaTeX, InkTeX v2.
+    /// Handwriting to LaTeX, InkTeX v4.
     Formula,
 }
 
@@ -28,7 +28,10 @@ enum Asset {
         sha256: &'static str,
     },
     /// A zip whose files are all put in the model's folder, ignoring the folders inside it.
-    Zip { sha256: &'static str },
+    Zip {
+        name: &'static str,
+        sha256: &'static str,
+    },
 }
 
 struct Spec {
@@ -59,23 +62,20 @@ const TEXT: Spec = Spec {
 };
 
 const FORMULA: Spec = Spec {
-    folder: "inktex-v2",
-    base_url: "https://github.com/Wosca/inktex/releases/download/v0.2.0-models/",
+    folder: "inktex-v4",
+    base_url: "https://github.com/Wosca/inktex/releases/download/v0.7.0-inktex-v4/",
     asset: &[Asset::Zip {
-        sha256: "062f72cf8fcfa69c4890bf177495873178840bab2a0f25017f7063159c1720f3",
+        name: "inktex-v4-onnx-int8.zip",
+        sha256: "3487db35688eb6b412475093e93e393faede7482b8cb37e8987f8a5500e174cd",
     }],
     files: &[
         "manifest.json",
-        "stroke_encoder_v2.onnx",
-        "vision_encoder_v2.onnx",
-        "fusion_memproj_v2.onnx",
-        "decoder_step_v2.onnx",
-        "writer_style_v2.onnx",
+        "encoder_int8.onnx",
+        "decoder_step_int8.onnx",
     ],
-    credit: "InkTeX v2 by Wosca, an on-device handwritten math recognizer. MIT license.",
+    credit: "InkTeX v4 by Wosca, an on-device handwritten math recognizer (206 MB). \
+             For non-commercial use only: CC BY-NC-SA 4.0.",
 };
-
-const ZIP_NAME: &str = "inktex-v2-ipad-bundle-fp16.zip";
 
 impl ModelId {
     fn spec(self) -> &'static Spec {
@@ -89,7 +89,12 @@ impl ModelId {
         self.spec().credit
     }
 
-    fn folder(self) -> Option<PathBuf> {
+    /// Whether Rnote can run the model itself, without a recognizer program.
+    pub fn built_in(self) -> bool {
+        self == Self::Formula
+    }
+
+    pub fn folder(self) -> Option<PathBuf> {
         Some(root()?.join(self.spec().folder))
     }
 
@@ -183,8 +188,8 @@ fn install(id: ModelId) -> anyhow::Result<()> {
                 let file = fetch(&format!("{}{name}", spec.base_url), sha256, &dir)?;
                 file.persist(dir.join(name))?;
             }
-            Asset::Zip { sha256 } => {
-                let file = fetch(&format!("{}{ZIP_NAME}", spec.base_url), sha256, &dir)?;
+            Asset::Zip { name, sha256 } => {
+                let file = fetch(&format!("{}{name}", spec.base_url), sha256, &dir)?;
                 unzip(file.path(), &dir, spec.files)?;
             }
         }

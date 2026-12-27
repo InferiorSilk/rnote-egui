@@ -4,7 +4,7 @@ use super::brushstroke::BrushStroke;
 use super::content::GeneratedContentImages;
 use super::shapestroke::ShapeStroke;
 use super::vectorimage::VectorImage;
-use super::{Content, TextStroke};
+use super::{Content, FillStroke, TextStroke};
 use crate::Engine;
 use crate::Image;
 use crate::Svg;
@@ -20,6 +20,7 @@ use rnote_compose::ext::AabbExt;
 use rnote_compose::penpath::Element;
 use rnote_compose::shapes::{Rectangle, Shapeable};
 use rnote_compose::style::smooth::SmoothOptions;
+use rnote_compose::style::textured::{Medium, TexturedOptions};
 use rnote_compose::{Color, PenPath, Style};
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -41,6 +42,8 @@ pub enum Stroke {
     DiagramNode(crate::diagram::DiagramNode),
     #[serde(rename = "diagramconnector")]
     DiagramConnector(crate::diagram::DiagramConnector),
+    #[serde(rename = "fillstroke")]
+    FillStroke(FillStroke),
 }
 
 impl Content for Stroke {
@@ -53,6 +56,7 @@ impl Content for Stroke {
             Stroke::BitmapImage(bitmapimage) => bitmapimage.gen_svg(),
             Stroke::DiagramNode(node) => node.gen_svg(),
             Stroke::DiagramConnector(connector) => connector.gen_svg(),
+            Stroke::FillStroke(fill) => fill.gen_svg(),
         }
     }
 
@@ -61,6 +65,10 @@ impl Content for Stroke {
         viewport: Aabb,
         image_scale: f64,
     ) -> Result<GeneratedContentImages, anyhow::Error> {
+        if self.watercolor_options().is_some() {
+            // Drawn together with all others by the engine.
+            return Ok(GeneratedContentImages::Full(vec![]));
+        }
         match self {
             Stroke::BrushStroke(brushstroke) => brushstroke.gen_images(viewport, image_scale),
             Stroke::ShapeStroke(shapestroke) => shapestroke.gen_images(viewport, image_scale),
@@ -69,6 +77,7 @@ impl Content for Stroke {
             Stroke::BitmapImage(bitmapimage) => bitmapimage.gen_images(viewport, image_scale),
             Stroke::DiagramNode(node) => node.gen_images(viewport, image_scale),
             Stroke::DiagramConnector(connector) => connector.gen_images(viewport, image_scale),
+            Stroke::FillStroke(fill) => fill.gen_images(viewport, image_scale),
         }
     }
 
@@ -85,6 +94,7 @@ impl Content for Stroke {
             Stroke::BitmapImage(bitmapimage) => bitmapimage.draw_highlight(cx, total_zoom),
             Stroke::DiagramNode(node) => node.draw_highlight(cx, total_zoom),
             Stroke::DiagramConnector(connector) => connector.draw_highlight(cx, total_zoom),
+            Stroke::FillStroke(fill) => fill.draw_highlight(cx, total_zoom),
         }
     }
 
@@ -97,6 +107,7 @@ impl Content for Stroke {
             Stroke::BitmapImage(bitmapimage) => bitmapimage.update_geometry(),
             Stroke::DiagramNode(node) => node.update_geometry(),
             Stroke::DiagramConnector(connector) => connector.update_geometry(),
+            Stroke::FillStroke(fill) => fill.update_geometry(),
         }
     }
 }
@@ -111,6 +122,7 @@ impl Drawable for Stroke {
             Stroke::BitmapImage(bitmapimage) => bitmapimage.draw(cx, image_scale),
             Stroke::DiagramNode(node) => node.draw(cx, image_scale),
             Stroke::DiagramConnector(connector) => connector.draw(cx, image_scale),
+            Stroke::FillStroke(fill) => fill.draw(cx, image_scale),
         }
     }
 }
@@ -125,6 +137,7 @@ impl Shapeable for Stroke {
             Self::BitmapImage(bitmapimage) => bitmapimage.bounds(),
             Self::DiagramNode(node) => node.bounds(),
             Self::DiagramConnector(connector) => connector.bounds(),
+            Self::FillStroke(fill) => fill.bounds(),
         }
     }
 
@@ -137,6 +150,7 @@ impl Shapeable for Stroke {
             Self::BitmapImage(bitmapimage) => bitmapimage.hitboxes(),
             Self::DiagramNode(node) => node.hitboxes(),
             Self::DiagramConnector(connector) => connector.hitboxes(),
+            Self::FillStroke(fill) => fill.hitboxes(),
         }
     }
 
@@ -149,6 +163,7 @@ impl Shapeable for Stroke {
             Self::BitmapImage(bitmapimage) => bitmapimage.outline_path(),
             Self::DiagramNode(node) => node.outline_path(),
             Self::DiagramConnector(connector) => connector.outline_path(),
+            Self::FillStroke(fill) => fill.outline_path(),
         }
     }
 }
@@ -177,6 +192,9 @@ impl Transformable for Stroke {
             Self::DiagramConnector(connector) => {
                 connector.translate(offset);
             }
+            Self::FillStroke(fill) => {
+                fill.translate(offset);
+            }
         }
     }
 
@@ -202,6 +220,9 @@ impl Transformable for Stroke {
             }
             Self::DiagramConnector(connector) => {
                 connector.rotate(angle, center);
+            }
+            Self::FillStroke(fill) => {
+                fill.rotate(angle, center);
             }
         }
     }
@@ -229,11 +250,26 @@ impl Transformable for Stroke {
             Self::DiagramConnector(connector) => {
                 connector.scale(scale);
             }
+            Self::FillStroke(fill) => {
+                fill.scale(scale);
+            }
         }
     }
 }
 
 impl Stroke {
+    pub(crate) fn watercolor_options(&self) -> Option<&TexturedOptions> {
+        let style = match self {
+            Stroke::BrushStroke(b) => &b.style,
+            Stroke::ShapeStroke(s) => &s.style,
+            _ => return None,
+        };
+        match style {
+            Style::Textured(o) if o.medium == Medium::Watercolor => Some(o),
+            _ => None,
+        }
+    }
+
     /// The default offset in surface coords when importing a stroke.
     pub const IMPORT_OFFSET_DEFAULT: Vector2 = Vector2::splat(32.);
 
@@ -244,6 +280,7 @@ impl Stroke {
             Stroke::TextStroke(_) => StrokeLayer::UserLayer(0),
             Stroke::DiagramNode(_) | Stroke::DiagramConnector(_) => StrokeLayer::UserLayer(0),
             Stroke::VectorImage(_) | Stroke::BitmapImage(_) => StrokeLayer::Image,
+            Stroke::FillStroke(_) => StrokeLayer::UserLayer(0),
         }
     }
 
@@ -251,15 +288,22 @@ impl Stroke {
     /// stand for handwriting.
     pub fn is_erasable(&self) -> bool {
         match self {
-            Stroke::BrushStroke(_) | Stroke::ShapeStroke(_) => true,
+            // Without it, erased watercolor would come back.
+            Stroke::BrushStroke(_) => !self.watercolor_options().is_some_and(|o| o.erases),
+            Stroke::ShapeStroke(_) => true,
             Stroke::DiagramNode(_) | Stroke::DiagramConnector(_) => true,
             Stroke::VectorImage(image) => image.formula.is_some(),
             Stroke::TextStroke(_) | Stroke::BitmapImage(_) => false,
+            Stroke::FillStroke(_) => true,
         }
     }
 
     /// The lines a zigzag has to cross to erase the stroke.
     pub fn scribble_targets(&self) -> kurbo::BezPath {
+        // Hatching an area with a zigzag is a normal way to shade it.
+        if let Stroke::FillStroke(_) = self {
+            return kurbo::BezPath::new();
+        }
         let mut path = self.outline_path();
         // The outline of an image is only its frame, which a zigzag within it does not reach
         if let Stroke::VectorImage(image) = self {
@@ -331,6 +375,13 @@ impl Stroke {
                 connector.label_bg = connector.label_bg.to_inverted_brightness_color();
                 true
             }
+            Stroke::FillStroke(fill) => {
+                if let Some(color) = fill.style.stroke_color() {
+                    fill.style
+                        .set_stroke_color(color.to_inverted_brightness_color());
+                }
+                true
+            }
         }
     }
 
@@ -380,6 +431,12 @@ impl Stroke {
             Stroke::DiagramConnector(connector) => {
                 connector.stroke_color = connector.stroke_color.to_darkest_color();
                 connector.label_text.color = connector.label_text.color.to_darkest_color();
+                true
+            }
+            Stroke::FillStroke(fill) => {
+                if let Some(color) = fill.style.stroke_color() {
+                    fill.style.set_stroke_color(color.to_darkest_color());
+                }
                 true
             }
         }
@@ -870,6 +927,33 @@ impl Stroke {
                             current_dpi,
                             xoppformat::XoppFile::DPI,
                         ),
+                        data: base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            png_data,
+                        ),
+                    },
+                ))
+            }
+            Stroke::FillStroke(fill) => {
+                let png_data = match fill.export_to_bitmap_image_bytes(
+                    image::ImageFormat::Png,
+                    Engine::STROKE_EXPORT_IMAGE_SCALE,
+                ) {
+                    Ok(image_bytes) => image_bytes,
+                    Err(e) => {
+                        error!("Converting FillStroke to XoppImage failed, Err: {e:?}");
+                        return None;
+                    }
+                };
+                let bounds = fill.bounds();
+                let to_xopp =
+                    |v| utils::convert_value_dpi(v, current_dpi, xoppformat::XoppFile::DPI);
+                Some(xoppformat::XoppStrokeType::XoppImage(
+                    xoppformat::XoppImage {
+                        left: to_xopp(bounds.mins.x),
+                        top: to_xopp(bounds.mins.y),
+                        right: to_xopp(bounds.maxs.x),
+                        bottom: to_xopp(bounds.maxs.y),
                         data: base64::Engine::encode(
                             &base64::engine::general_purpose::STANDARD,
                             png_data,

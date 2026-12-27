@@ -343,6 +343,12 @@ impl Engine {
         if strokes.is_empty() {
             return widget_flags;
         }
+        let only_pages = strokes
+            .iter()
+            .all(|(_, layer)| *layer == Some(StrokeLayer::Document));
+        if !only_pages && !self.store.active_layer().is_open() {
+            return Self::layer_closed();
+        }
         let select = !adjust_document;
 
         // we need to always deselect all strokes. Even tough changing the pen style deselects too, it does only when
@@ -468,12 +474,13 @@ impl Engine {
         ink: &Ink,
         replacement: impl FnOnce(Aabb, Color) -> anyhow::Result<Stroke>,
     ) -> anyhow::Result<WidgetFlags> {
+        let mut keys = ink.keys.clone();
+        keys.retain(|&key| self.store.can_edit(key));
         let area = self
             .store
-            .bounds_for_strokes(&ink.keys)
+            .bounds_for_strokes(&keys)
             .context("the handwriting is gone")?;
-        let color = ink
-            .keys
+        let color = keys
             .iter()
             .find_map(|&key| match self.store.get_stroke_ref(key)? {
                 Stroke::BrushStroke(brush) => brush.style.stroke_color(),
@@ -481,7 +488,7 @@ impl Engine {
             })
             .unwrap_or(Color::BLACK);
         let stroke = replacement(area, color)?;
-        self.store.set_trashed_keys(&ink.keys, true);
+        self.store.set_trashed_keys(&keys, true);
         Ok(self.insert_selected(stroke))
     }
 
@@ -516,6 +523,9 @@ impl Engine {
     /// Insert text.
     pub fn insert_text(&mut self, text: String, pos: Option<Vector2>) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
+        if !self.store.active_layer().is_open() {
+            return Self::layer_closed();
+        }
 
         // we need to always deselect all strokes. Even tough changing the pen style deselects too, but only when the pen is actually changed.
         let all_strokes = self.store.stroke_keys_as_rendered();
@@ -542,6 +552,9 @@ impl Engine {
         resize: ImageSizeOption,
     ) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
+        if !self.store.active_layer().is_open() {
+            return Self::layer_closed();
+        }
 
         // we need to always deselect all strokes
         // even though changing the pen style deselects too, but only when the pen is actually different.

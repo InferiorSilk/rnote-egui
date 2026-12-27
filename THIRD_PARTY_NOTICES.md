@@ -16,13 +16,15 @@ The paper describing BRUSH is:
 
 ## Handwriting to LaTeX
 
-The optional formula model is InkTeX v2 by Wosca, released under the MIT licence. Rnote downloads the author's five-graph FP16 ONNX bundle.
+The optional formula model is InkTeX v4 by Wosca. Rnote downloads the author's INT8 ONNX bundle unchanged. Its weights are for non-commercial use only, under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The preparation of the strokes in `crates/rnote-egui/src/inktex` is ported from the InkTeX source, which is under the MIT licence, Copyright (c) 2026 Oscar Laredo.
 
 - [InkTeX source and licence](https://github.com/Wosca/inktex)
-- [InkTeX v2 model release](https://github.com/Wosca/inktex/releases/tag/v0.2.0-models)
+- [InkTeX v4 model release](https://github.com/Wosca/inktex/releases/tag/v0.7.0-inktex-v4)
 
 ## Runtime support
 
-Rnote downloads model files and passes their directory and the selected device to a recognizer executable configured by the user. The executable must implement Rnote's line-based JSON protocol. Rnote does not currently ship that executable or its inference runtime. Device discovery and fallback therefore depend on the configured recognizer. The released InkTeX ONNX bundle is described by its author as an iPad bundle, so this fork has not established that it runs on Windows CPU, GPU or NPU through a general-purpose runtime.
+Rnote runs the formula model on the CPU with [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT licence, Copyright (c) Microsoft Corporation), which is linked into the application.
 
-This is a release limitation. Do not describe the current model downloads as a ready-to-use, hardware-accelerated recognition feature.
+Text recognition needs a recognizer executable configured by the user, which can also be used for formulas. Rnote passes it the directory of the models and the selected device. The executable must implement Rnote's line-based JSON protocol. Device discovery and fallback depend on it.
+
+Do not describe text recognition as ready to use, nor any recognition as hardware-accelerated.

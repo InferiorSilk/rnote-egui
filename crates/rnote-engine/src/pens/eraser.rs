@@ -3,12 +3,18 @@ use super::PenBehaviour;
 use super::PenStyle;
 use super::pensconfig::eraserconfig::EraserStyle;
 use crate::engine::{EngineView, EngineViewMut};
+use crate::store::StrokeKey;
+use crate::strokes::{BrushStroke, Stroke};
 use crate::{DrawableOnDoc, WidgetFlags};
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use piet::RenderContext;
+use rnote_compose::Style;
 use rnote_compose::eventresult::{EventPropagation, EventResult};
 use rnote_compose::penevent::{PenEvent, PenProgress};
-use rnote_compose::penpath::Element;
+use rnote_compose::penpath::{Element, Segment};
+use rnote_compose::style::PressureCurve;
+use rnote_compose::style::textured::{Medium, TexturedOptions};
+use std::collections::HashSet;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -21,13 +27,90 @@ pub enum EraserState {
 #[derive(Clone, Debug)]
 pub struct Eraser {
     pub(crate) state: EraserState,
+    /// The stroke that erases watercolor, once there was some below.
+    watercolor_eraser: Option<StrokeKey>,
+    /// The fills whose images were only changed in place.
+    fills: HashSet<StrokeKey>,
 }
 
 impl Default for Eraser {
     fn default() -> Self {
         Self {
             state: EraserState::Up,
+            watercolor_eraser: None,
+            fills: HashSet::new(),
         }
+    }
+}
+
+impl Eraser {
+    fn erase(&mut self, element: Element, engine_view: &mut EngineViewMut) -> WidgetFlags {
+        let start = match self.state {
+            EraserState::Down(last) => last,
+            _ => element,
+        };
+        let config = &engine_view.config.pens_config.eraser_config;
+        if config.style != EraserStyle::SplitCollidingStrokes {
+            return erase(element, engine_view);
+        }
+        let viewport = engine_view.camera.viewport();
+        let radius = config.eraser_bounds(element).extents().min_element() * 0.5;
+        let fills = engine_view.store.erase_from_fills(
+            start.pos,
+            element.pos,
+            radius,
+            viewport,
+            engine_view.camera.image_scale(),
+        );
+        let mut widget_flags = erase(element, engine_view);
+        let config = &engine_view.config.pens_config.eraser_config;
+        if !fills.is_empty() {
+            widget_flags.store_modified = true;
+            widget_flags.resize = true;
+            self.fills.extend(fills);
+        }
+        if self.watercolor_eraser.is_none()
+            && engine_view
+                .store
+                .touches_watercolor(start.pos, element.pos, radius, viewport)
+        {
+            let options = TexturedOptions {
+                medium: Medium::Watercolor,
+                stroke_width: config.width,
+                erases: true,
+                rest: config.watercolor_rest,
+                stays_wet: config.watercolor_stays_wet,
+                pressure_curve: PressureCurve::Const,
+                ..Default::default()
+            };
+            let stroke = BrushStroke::new(start, Style::Textured(options));
+            let key = engine_view
+                .store
+                .insert_stroke(Stroke::BrushStroke(stroke), None);
+            self.watercolor_eraser = Some(key);
+        }
+        if let Some(key) = self.watercolor_eraser {
+            let segments = vec![Segment::LineTo { end: element }];
+            widget_flags.store_modified |= engine_view.store.append_brush_segments(key, segments);
+        }
+        widget_flags
+    }
+
+    /// Ends erasing, which is then a single step in the history.
+    fn finish(&mut self, engine_view: &mut EngineViewMut) -> WidgetFlags {
+        self.state = EraserState::Up;
+        if let Some(key) = self.watercolor_eraser.take() {
+            engine_view.store.update_geometry_for_stroke(key);
+        }
+        let fills: Vec<_> = self.fills.drain().collect();
+        engine_view.store.set_rendering_dirty_for_strokes(&fills);
+        engine_view.store.regenerate_rendering_for_strokes_threaded(
+            engine_view.tasks_tx.clone(),
+            &fills,
+            engine_view.camera.viewport(),
+            engine_view.camera.image_scale(),
+        );
+        engine_view.store.record(Instant::now())
     }
 }
 
@@ -56,9 +139,9 @@ impl PenBehaviour for Eraser {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
 
-        let event_result = match (&mut self.state, event) {
+        let event_result = match (self.state, event) {
             (EraserState::Up | EraserState::Proximity { .. }, PenEvent::Down { element, .. }) => {
-                widget_flags |= erase(element, engine_view);
+                widget_flags |= self.erase(element, engine_view);
                 self.state = EraserState::Down(element);
                 EventResult {
                     handled: true,
@@ -67,6 +150,9 @@ impl PenBehaviour for Eraser {
                 }
             }
             (EraserState::Up | EraserState::Down { .. }, PenEvent::Proximity { element, .. }) => {
+                if matches!(self.state, EraserState::Down(_)) {
+                    widget_flags |= self.finish(engine_view);
+                }
                 self.state = EraserState::Proximity(element);
                 EventResult {
                     handled: false,
@@ -82,9 +168,9 @@ impl PenBehaviour for Eraser {
                 propagate: EventPropagation::Proceed,
                 progress: PenProgress::Idle,
             },
-            (EraserState::Down(current_element), PenEvent::Down { element, .. }) => {
-                widget_flags |= erase(element, engine_view);
-                *current_element = element;
+            (EraserState::Down(_), PenEvent::Down { element, .. }) => {
+                widget_flags |= self.erase(element, engine_view);
+                self.state = EraserState::Down(element);
                 EventResult {
                     handled: true,
                     propagate: EventPropagation::Stop,
@@ -92,9 +178,8 @@ impl PenBehaviour for Eraser {
                 }
             }
             (EraserState::Down { .. }, PenEvent::Up { element, .. }) => {
-                widget_flags |=
-                    erase(element, engine_view) | engine_view.store.record(Instant::now());
-                self.state = EraserState::Up;
+                widget_flags |= self.erase(element, engine_view);
+                widget_flags |= self.finish(engine_view);
                 EventResult {
                     handled: true,
                     propagate: EventPropagation::Stop,
@@ -114,8 +199,8 @@ impl PenBehaviour for Eraser {
                     progress: PenProgress::Idle,
                 }
             }
-            (EraserState::Proximity(current_element), PenEvent::Proximity { element, .. }) => {
-                *current_element = element;
+            (EraserState::Proximity(_), PenEvent::Proximity { element, .. }) => {
+                self.state = EraserState::Proximity(element);
                 EventResult {
                     handled: false,
                     propagate: EventPropagation::Proceed,
@@ -123,8 +208,7 @@ impl PenBehaviour for Eraser {
                 }
             }
             (EraserState::Proximity { .. } | EraserState::Down { .. }, PenEvent::Cancel) => {
-                self.state = EraserState::Up;
-                widget_flags |= engine_view.store.record(Instant::now());
+                widget_flags |= self.finish(engine_view);
                 EventResult {
                     handled: true,
                     propagate: EventPropagation::Stop,
@@ -179,22 +263,6 @@ impl DrawableOnDoc for Eraser {
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        let bg = engine_view.document.config.background.color;
-        let dark_bg = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) < 0.5;
-        let outline_color = if dark_bg {
-            piet::Color::rgba8(245, 245, 248, 215)
-        } else {
-            piet::Color::rgba8(35, 38, 44, 200)
-        };
-        let fill_color = match (dark_bg, matches!(self.state, EraserState::Down(_))) {
-            (true, true) => piet::Color::rgba8(255, 255, 255, 36),
-            (true, false) => piet::Color::rgba8(255, 255, 255, 16),
-            (false, true) => piet::Color::rgba8(20, 22, 26, 28),
-            (false, false) => piet::Color::rgba8(20, 22, 26, 12),
-        };
-        let zoom = engine_view.camera.total_zoom();
-        let outline_width = 1.5 / zoom;
-
         match &self.state {
             EraserState::Up => {}
             EraserState::Proximity(current_element) | EraserState::Down(current_element) => {
@@ -206,16 +274,7 @@ impl DrawableOnDoc for Eraser {
                 let center = kurbo::Point::new(bounds.center()[0], bounds.center()[1]);
                 let radius = bounds.extents()[0].min(bounds.extents()[1]) * 0.5;
                 let active = matches!(self.state, EraserState::Down(_));
-
-                cx.fill(kurbo::Circle::new(center, radius), &fill_color);
-                let ring = kurbo::Circle::new(center, (radius - outline_width * 0.5).max(0.5));
-                if active {
-                    cx.stroke(ring, &outline_color, outline_width);
-                } else {
-                    let mut style = piet::StrokeStyle::new();
-                    style.set_dash_pattern([4.0 / zoom, 3.0 / zoom]);
-                    cx.stroke_styled(ring, &outline_color, outline_width, &style);
-                }
+                super::draw_footprint(cx, engine_view, center, radius, active);
             }
         }
 

@@ -274,6 +274,13 @@ impl EngineDocument {
             let (widget_flags, _quit) = self.engine.handle_engine_task(task);
             self.handle_widget_flags(widget_flags);
         }
+        if self
+            .engine
+            .watercolor_frame_delay()
+            .is_some_and(|delay| delay.is_zero())
+        {
+            self.engine.animation.claim_frame();
+        }
         if self.engine.animation.process_frame() {
             self.engine.handle_animation_frame();
             self.ctx.request_repaint();
@@ -367,10 +374,14 @@ impl EngineDocument {
     }
 
     pub fn render(&self, size: egui::Vec2) -> Frame {
-        self.engine.render_frame(Aabb::new(
+        let frame = self.engine.render_frame(Aabb::new(
             Vector2::ZERO,
             Vector2::new(size.x.into(), size.y.into()),
-        ))
+        ));
+        if let Some(delay) = self.engine.watercolor_frame_delay() {
+            self.ctx.request_repaint_after(delay);
+        }
+        frame
     }
 
     /// Only re-renders content once the viewport leaves the rendered area, which includes a

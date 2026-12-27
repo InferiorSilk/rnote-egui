@@ -137,7 +137,9 @@ pub fn hit_test_port(
 ) -> Option<(DiagramId, PortId, PortAnchor)> {
     let mut best: Option<(DiagramId, PortId, PortAnchor, f64)> = None;
     for key in store.stroke_keys_unordered() {
-        if let Some(Stroke::DiagramNode(node)) = store.get_stroke_ref(key) {
+        if store.can_edit(key)
+            && let Some(Stroke::DiagramNode(node)) = store.get_stroke_ref(key)
+        {
             let (port_id, anchor, dist) = node.nearest_port(point);
             if dist <= radius && best.as_ref().is_none_or(|b| dist < b.3) {
                 best = Some((node.id, port_id, anchor, dist));
@@ -149,7 +151,8 @@ pub fn hit_test_port(
 
 /// Hit-tests non-trashed [`DiagramNode`]s at `point`, preferring higher `z_index` / topmost rendered order.
 pub fn hit_test_node(store: &StrokeStore, point: Vector2) -> Option<(StrokeKey, DiagramId)> {
-    let keys = store.stroke_keys_as_rendered();
+    let mut keys = store.stroke_keys_as_rendered();
+    keys.retain(|&key| store.can_edit(key));
     let mut best: Option<(StrokeKey, DiagramId, i32)> = None;
     for key in keys.into_iter().rev() {
         if let Some(Stroke::DiagramNode(node)) = store.get_stroke_ref(key) {
@@ -175,7 +178,7 @@ pub fn compute_store_snap_guides(
     let others: Vec<Aabb> = store
         .stroke_keys_unordered()
         .into_iter()
-        .filter(|k| !ignore.contains(k))
+        .filter(|k| !ignore.contains(k) && store.is_shown(*k))
         .filter_map(|k| match store.get_stroke_ref(k) {
             Some(Stroke::DiagramNode(node)) => Some(node.bounds),
             _ => None,

@@ -1194,6 +1194,21 @@ impl DiagramController {
                     source_node_id,
                     side,
                 } => {
+                    // The dots lie where arrows begin, and close shapes reach beneath them.
+                    let below = self
+                        .cached_nodes
+                        .iter()
+                        .find(|(_, id, ..)| *id == source_node_id)
+                        .and_then(|(_, _, rect, ..)| {
+                            let pos = screen_to_doc(side.dot_pos(*rect));
+                            engine.diagram_hit_test(pos, 10.0 / engine.camera.total_zoom())
+                        });
+                    if let Some((key, _)) = below {
+                        engine.diagram_select_single(key);
+                        self.sync_overlay_from_engine(engine, canvas);
+                        flags.redraw = true;
+                        continue;
+                    }
                     let kind = self.ui.selected_shape.unwrap_or(EngShapeKind::RoundedRect);
                     if engine.diagram_quick_add(source_node_id, from_ui_port(side), kind, 80.0) {
                         flags.redraw = true;
@@ -1352,6 +1367,12 @@ impl DiagramController {
                     done: false,
                 },
             )
+    }
+
+    /// Closes the label editor. What was typed is already part of the document.
+    pub fn finish_label(&mut self) {
+        self.overlay.inline_edit = None;
+        self.editing = None;
     }
 
     pub fn is_editing_label(&self) -> bool {
@@ -1547,6 +1568,9 @@ impl DiagramController {
         eng_kind: EngShapeKind,
         center_doc: Vector2,
     ) -> WidgetFlags {
+        if !engine.active_layer().is_open() {
+            return Engine::layer_closed();
+        }
         let mut node = DiagramNode::new(eng_kind, center_doc, eng_kind.default_size());
         // The corner radius belongs to the shape kind, not to the last edited style.
         let corner_radius = node.style.corner_radius;
@@ -1600,6 +1624,9 @@ impl DiagramController {
         template: DiagramTemplateKind,
         origin: Vector2,
     ) -> WidgetFlags {
+        if !engine.active_layer().is_open() {
+            return Engine::layer_closed();
+        }
         let mut nodes: Vec<DiagramNode> = Vec::new();
         let mut conns: Vec<DiagramConnector> = Vec::new();
 
@@ -2045,6 +2072,96 @@ mod tests {
         edited.underline = true;
         controller.apply_text_style(&mut engine, &shown, &edited);
         assert_eq!(controller.selected_text_style(&engine), Some(edited));
+    }
+
+    #[test]
+    fn clicks_select_shapes_and_arrows_next_to_each_other() {
+        for routing in [
+            ConnectorRouting::Straight,
+            ConnectorRouting::Orthogonal,
+            ConnectorRouting::Curved,
+        ] {
+            let ctx = egui::Context::default();
+            let mut engine = Engine::default();
+            let mut controller = DiagramController::default();
+            controller.set_mode_active(true);
+            let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
+            let node = |x: f64| {
+                DiagramNode::new(
+                    EngShapeKind::Rectangle,
+                    Vector2::new(x, 300.0),
+                    Vector2::new(120.0, 80.0),
+                )
+            };
+            let (a, b) = (node(150.0), node(650.0));
+            let mut arrow = DiagramConnector::new(
+                ConnectorEndpoint::Attached {
+                    node_id: a.id,
+                    port: PortId::Right,
+                },
+                ConnectorEndpoint::Attached {
+                    node_id: b.id,
+                    port: PortId::Left,
+                },
+            );
+            arrow.routing = routing;
+            let a = engine.diagram_insert_node(a);
+            let b = engine.diagram_insert_node(b);
+            let arrow = engine.diagram_insert_connector(arrow);
+
+            let offset = -engine.camera.offset().x as f32;
+            let mut time = 0.0;
+            let mut click = |x: f32, y: f32| {
+                let pos = Pos2::new(x + offset, y + offset);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let moved = egui::Event::PointerMoved(pos);
+                for event in [moved.clone(), button(true), button(false), moved] {
+                    time += 0.4;
+                    let input = egui::RawInput {
+                        screen_rect: Some(canvas),
+                        time: Some(time),
+                        events: vec![event],
+                        ..Default::default()
+                    };
+                    let mut actions = Vec::new();
+                    let mut output = ctx.run_ui(input, |ui| {
+                        let _ = controller.handle_edit_keys(ui.ctx(), canvas, &mut engine);
+                        controller.sync_overlay_from_engine(&engine, canvas);
+                        let flags = controller.handle_canvas_pointer(ui, canvas, &mut engine);
+                        let _ = controller.record_history(ui.ctx(), &mut engine, &flags);
+                        crate::panels::diagram::draw_diagram_canvas_overlay(
+                            ui,
+                            canvas,
+                            &mut controller.overlay,
+                            &mut actions,
+                        );
+                        crate::panels::diagram::draw_diagram_inspector(
+                            ui.ctx(),
+                            &mut controller.ui,
+                            &mut actions,
+                        );
+                    });
+                    output.textures_delta.clear();
+                    controller.handle_actions(actions, canvas, &mut engine);
+                }
+                engine.collab_selection_keys()
+            };
+            for _ in 0..2 {
+                assert_eq!(click(150.0, 300.0), [a], "{routing:?}");
+                assert_eq!(click(300.0, 300.0), [arrow], "{routing:?}");
+                assert_eq!(click(650.0, 300.0), [b], "{routing:?}");
+                // On the dot which adds a shape where there is no arrow.
+                assert_eq!(click(226.0, 300.0), [arrow], "{routing:?}");
+                assert_eq!(click(650.0, 300.0), [b], "{routing:?}");
+                assert_eq!(click(300.0, 300.0), [arrow], "{routing:?}");
+                assert_eq!(click(400.0, 450.0), [], "{routing:?}");
+            }
+        }
     }
 
     #[test]

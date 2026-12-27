@@ -3,12 +3,14 @@ pub mod background;
 pub mod config;
 pub mod format;
 pub mod layout;
+pub mod paper;
 
 // Re-exports
 pub use background::Background;
 pub use config::DocumentConfig;
 pub use format::Format;
 pub use layout::Layout;
+pub use paper::Paper;
 
 // Imports
 use self::background::PatternStyle;
@@ -264,7 +266,7 @@ impl Document {
         }
 
         if include_content {
-            let keys = store.stroke_keys_as_rendered();
+            let keys = store.stroke_keys_unordered();
             let content_bounds = if let Some(content_bounds) = store.bounds_for_strokes(&keys) {
                 content_bounds.extend_right_and_bottom_by(padding)
             } else {
@@ -313,7 +315,7 @@ impl Document {
         }
 
         if include_content {
-            let keys = store.stroke_keys_as_rendered();
+            let keys = store.stroke_keys_unordered();
             let content_bounds = if let Some(content_bounds) = store.bounds_for_strokes(&keys) {
                 content_bounds.extend_by(padding)
             } else {

@@ -49,6 +49,12 @@ impl Toasts {
         self.push(text, None, timeout)
     }
 
+    /// A toast that is kept instead of repeated while its reason persists.
+    pub fn dispatch_once(&mut self, text: &str) {
+        self.toasts.retain(|t| t.text != text);
+        self.dispatch_text(text, TEXT_TOAST_TIMEOUT_DEFAULT);
+    }
+
     pub fn dispatch_error(&mut self, err: &str) -> ToastId {
         self.push(err, None, None)
     }

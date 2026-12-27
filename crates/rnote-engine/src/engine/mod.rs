@@ -2,15 +2,18 @@
 pub mod animation;
 pub mod config;
 pub mod export;
+pub(crate) mod fill;
 pub mod formula;
 pub(crate) mod frame;
 mod highlights;
 pub mod import;
 pub mod ink;
+pub mod layers;
 pub mod rendering;
 pub mod snapshot;
 pub mod strokecontent;
 pub mod visual_debug;
+mod watercolor;
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +24,7 @@ pub use config::EngineConfig;
 pub use config::EngineConfigShared;
 pub use export::ExportPrefs;
 pub use import::ImportPrefs;
+pub use layers::LayerAction;
 pub use snapshot::EngineSnapshot;
 pub use strokecontent::{LayeredStroke, StrokeContent};
 
@@ -212,6 +216,8 @@ pub struct Engine {
     origin_indicator_texture: Option<rnote_frame::Texture>,
     #[serde(skip)]
     highlight_cache: std::sync::Mutex<Option<highlights::Cache>>,
+    #[serde(skip)]
+    watercolor: std::sync::Mutex<watercolor::Paintings>,
 }
 
 /// Registers the fonts bundled with Rnote for text layout, once per process.
@@ -248,6 +254,7 @@ impl Default for Engine {
             background_tile_texture: None,
             origin_indicator_texture: None,
             highlight_cache: Default::default(),
+            watercolor: Default::default(),
         }
     }
 }
@@ -342,6 +349,8 @@ impl Engine {
             stroke_components: Arc::clone(&store_history_entry.stroke_components),
             chrono_components: Arc::clone(&store_history_entry.chrono_components),
             chrono_counter: store_history_entry.chrono_counter,
+            layers: Arc::clone(&store_history_entry.layers),
+            active_layer: self.store.active_layer().id,
         }
     }
 
@@ -349,7 +358,7 @@ impl Engine {
     pub fn load_snapshot(&mut self, snapshot: EngineSnapshot) -> WidgetFlags {
         self.document = snapshot.document.extract_snapshot_data();
         self.camera = snapshot.camera.extract_snapshot_data();
-        let mut widget_flags = self.store.import_from_snapshot(&snapshot)
+        let mut widget_flags = self.store.import_from_snapshot(snapshot)
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
             | self.background_rendering_regenerate()
@@ -373,6 +382,7 @@ impl Engine {
     pub fn undo(&mut self, now: Instant) -> WidgetFlags {
         self.restore_page_height(false)
             | self.store.undo(now)
+            | self.leave_closed_layer()
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
             | self.update_rendering_current_viewport()
@@ -382,6 +392,7 @@ impl Engine {
     pub fn redo(&mut self, now: Instant) -> WidgetFlags {
         self.restore_page_height(true)
             | self.store.redo(now)
+            | self.leave_closed_layer()
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
             | self.update_rendering_current_viewport()
@@ -516,6 +527,7 @@ impl Engine {
         pen_mode: Option<PenMode>,
         now: Instant,
     ) -> (EventPropagation, WidgetFlags) {
+        self.prepare_watercolor(&event);
         self.penholder
             .handle_pen_event(event, pen_mode, now, &mut engine_view_mut!(self))
     }
@@ -654,7 +666,7 @@ impl Engine {
 
     pub fn set_scale_factor(&mut self, scale_factor: f64) -> WidgetFlags {
         self.store
-            .set_rendering_dirty_for_strokes(&self.store.stroke_keys_as_rendered());
+            .set_rendering_dirty_for_strokes(&self.store.stroke_keys_unordered());
         self.camera.set_scale_factor(scale_factor)
             | self.background_rendering_regenerate()
             | self.update_content_rendering_current_viewport()
@@ -719,7 +731,7 @@ impl Engine {
             .floor()
             .max(0.)
             .min((self.document.height / h).round() - 1.);
-        let keys = self.store.stroke_keys_as_rendered();
+        let keys = self.store.stroke_keys_as_stacked();
         self.store.set_selected_keys(&keys, false);
         let mut moved = Vec::new();
         let mut copies = Vec::new();
@@ -731,8 +743,8 @@ impl Engine {
             if page > current || (!duplicate && page == current) {
                 moved.push(key);
             } else if duplicate && page == current {
-                let layer = self.store.layer(key);
-                copies.push(self.store.insert_stroke(stroke.clone(), layer));
+                let stroke = stroke.clone();
+                copies.extend(self.store.insert_next_to(key, stroke));
             }
         }
         if !copies.is_empty() {
@@ -777,7 +789,7 @@ impl Engine {
             .floor()
             .max(0.)
             .min((self.document.height / page_height).ceil() - 1.);
-        let keys = self.store.stroke_keys_as_rendered();
+        let keys = self.store.stroke_keys_unordered();
         let mut removed = Vec::new();
         let mut shifted = Vec::new();
         for key in keys {
@@ -1137,6 +1149,7 @@ impl Engine {
     ///
     /// Can request another frame using `EngineViewMut#animation.claim_frame()`.
     pub fn handle_animation_frame(&mut self) {
+        self.dry_watercolor();
         self.penholder
             .handle_animation_frame(&mut engine_view_mut!(self));
     }
@@ -1157,7 +1170,7 @@ impl Engine {
     }
 
     pub fn collab_stroke_keys(&self) -> Vec<StrokeKey> {
-        self.store.stroke_keys_as_rendered()
+        self.store.stroke_keys_as_stacked()
     }
 
     pub fn collab_selection_keys(&self) -> Vec<StrokeKey> {
@@ -1168,13 +1181,19 @@ impl Engine {
         self.store.get_stroke_ref(key)
     }
 
+    /// Inserts a stroke of another person. See [Self::collab_place_stroke] for its drawing layer.
     pub fn collab_insert_stroke(
         &mut self,
         stroke: Stroke,
         layer: Option<crate::store::chrono_comp::StrokeLayer>,
     ) -> StrokeKey {
-        self.store
-            .with_suppressed_changes(|s| s.insert_stroke(stroke, layer))
+        let layer = layer.unwrap_or_else(|| stroke.extract_default_layer());
+        let base = self.store.base_layer();
+        self.store.with_suppressed_changes(|store| {
+            let key = store.insert_stroke_on(stroke, layer, base);
+            fill::put_below_outline(store, key);
+            key
+        })
     }
 
     /// Translates a remote stroke in place and shifts its rendered images without re-rendering.
@@ -1272,7 +1291,7 @@ impl Engine {
         );
     }
 
-    /// Snapshot of all diagram nodes (key, id, bounds, selected, label) in render order.
+    /// Snapshot of the diagram nodes on the active layer (key, id, bounds, selected, label) in render order.
     pub fn diagram_nodes_snapshot(
         &self,
     ) -> (
@@ -1286,7 +1305,7 @@ impl Engine {
             matches!(
                 self.store.get_stroke_ref(key),
                 Some(Stroke::DiagramNode(_) | Stroke::DiagramConnector(_))
-            )
+            ) && self.store.can_edit(key)
         });
         self.store.sort_keys_chrono(&mut diagram_keys);
         for key in diagram_keys {
@@ -1555,7 +1574,10 @@ impl Engine {
                 Some(Stroke::DiagramConnector(c)) => is_connector && c.id == id,
                 _ => false,
             };
-            if is_target && let Some(stroke) = self.store.get_stroke_mut(key) {
+            if is_target
+                && self.store.can_edit(key)
+                && let Some(stroke) = self.store.get_stroke_mut(key)
+            {
                 match stroke {
                     Stroke::DiagramNode(n) if !is_connector && n.id == id => {
                         if n.shape == crate::diagram::DiagramShapeKind::UmlClass {
@@ -1613,10 +1635,7 @@ impl Engine {
         crate::diagram::ConnectorRouting,
     )> {
         let mut out = Vec::new();
-        for key in self.store.stroke_keys_as_rendered() {
-            if !self.store.selected(key).unwrap_or(false) {
-                continue;
-            }
+        for key in self.store.selection_keys_as_rendered() {
             if let Some(Stroke::DiagramConnector(c)) = self.store.get_stroke_ref(key) {
                 out.push((key, c.id, c.cached_points.clone(), c.routing));
             }
@@ -1884,8 +1903,10 @@ impl Engine {
         }
 
         if !deleted_node_ids.is_empty() {
-            for key in self.store.stroke_keys_as_rendered() {
-                if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_ref(key) {
+            for key in self.store.stroke_keys_unordered() {
+                if self.store.can_edit(key)
+                    && let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_ref(key)
+                {
                     let start_orphan = conn
                         .start
                         .attached_node_id()

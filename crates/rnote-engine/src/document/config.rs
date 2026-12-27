@@ -46,6 +46,12 @@ impl DocumentConfig {
                 min
             };
         }
+        let strength = &mut config.background.paper_strength;
+        *strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            Background::PAPER_STRENGTH_DEFAULT
+        };
         Ok(config)
     }
 }
@@ -56,13 +62,14 @@ mod tests {
 
     #[test]
     fn remote_config_is_clamped() {
-        let hostile = br#"{"format":{"width":1e300,"height":-5,"dpi":1e9},"background":{"pattern_size":[0,1e12]}}"#;
+        let hostile = br#"{"format":{"width":1e300,"height":-5,"dpi":1e9},"background":{"pattern_size":[0,1e12],"paper":"cold_press","paper_strength":7}}"#;
         let c = DocumentConfig::from_remote_payload(hostile).unwrap();
         assert_eq!(c.format.width(), Format::WIDTH_MAX);
         assert_eq!(c.format.height(), Format::HEIGHT_MIN);
         assert_eq!(c.format.dpi(), Format::DPI_MAX);
         assert_eq!(c.background.pattern_size.x, 1.0);
         assert_eq!(c.background.pattern_size.y, 5000.0);
+        assert_eq!(c.background.paper_strength, 1.0);
         assert!(DocumentConfig::from_remote_payload(&vec![b' '; (1 << 20) + 1]).is_err());
     }
 }

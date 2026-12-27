@@ -24,6 +24,7 @@ piet = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 rand_pcg = { workspace = true }
+rayon = { workspace = true }
 regex = { workspace = true }
 rnote-render = { workspace = true }
 rough_piet = { workspace = true }

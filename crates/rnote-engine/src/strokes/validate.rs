@@ -1,5 +1,5 @@
 //! Validation of strokes received from untrusted collaboration peers.
-use super::Stroke;
+use super::{FillStroke, Stroke};
 use crate::diagram::DiagramId;
 use anyhow::{bail, ensure};
 use p2d::bounding_volume::Aabb;
@@ -120,6 +120,34 @@ impl Stroke {
                     "too many route points"
                 );
                 check_font_size(c.label_text.font_size)?;
+            }
+            Stroke::FillStroke(f) => {
+                ensure!(
+                    !matches!(f.style, rnote_compose::Style::Rough(_)),
+                    "invalid fill style"
+                );
+                if let Some(path) = &f.texture_path {
+                    use rnote_compose::style::textured::Medium;
+                    ensure!(f.is_ink, "unexpected pen path on a bucket fill");
+                    ensure!(
+                        matches!(&f.style, rnote_compose::Style::Textured(o)
+                        if !matches!(o.medium, Medium::Watercolor | Medium::Dots)
+                        && !o.erases && !o.sponge && (0.0..=4096.0).contains(&o.stroke_width)),
+                        "invalid clipped texture"
+                    );
+                    ensure!(
+                        path.segments.len() <= FillStroke::POINTS_MAX,
+                        "texture path too long"
+                    );
+                    check_bounds(path.bounds())?;
+                }
+                ensure!(!f.is_empty(), "empty fill");
+                ensure!(
+                    f.rings().iter().all(|ring| ring.len() >= 3),
+                    "invalid outline of a fill"
+                );
+                let points: usize = f.rings().iter().map(Vec::len).sum();
+                ensure!(points <= FillStroke::POINTS_MAX, "fill too detailed");
             }
         }
         check_bounds(self.bounds())

@@ -2,7 +2,7 @@
 use crate::document::background;
 use crate::engine::import::XoppImportPrefs;
 use crate::fileformats::{FileFormatLoader, rnoteformat, xoppformat};
-use crate::store::{ChronoComponent, StrokeKey};
+use crate::store::{ChronoComponent, LayerId, Layers, StrokeKey};
 use crate::strokes::Stroke;
 use crate::{Camera, Document, Engine};
 use anyhow::Context;
@@ -24,9 +24,18 @@ pub struct EngineSnapshot {
     #[serde(rename = "stroke_components")]
     pub stroke_components: Arc<SlotMap<StrokeKey, Arc<Stroke>>>,
     #[serde(rename = "chrono_components")]
-    pub chrono_components: Arc<SecondaryMap<StrokeKey, Arc<ChronoComponent>>>,
+    pub chrono_components: Arc<SecondaryMap<StrokeKey, ChronoComponent>>,
     #[serde(rename = "chrono_counter")]
     pub chrono_counter: u32,
+    #[serde(rename = "layers", skip_serializing_if = "is_default")]
+    pub layers: Arc<Layers>,
+    /// The layer the tools work on.
+    #[serde(rename = "active_layer", skip_serializing_if = "LayerId::is_base")]
+    pub active_layer: LayerId,
+}
+
+fn is_default(layers: &Arc<Layers>) -> bool {
+    layers.is_default()
 }
 
 impl Default for EngineSnapshot {
@@ -37,6 +46,8 @@ impl Default for EngineSnapshot {
             stroke_components: Arc::new(SlotMap::with_key()),
             chrono_components: Arc::new(SecondaryMap::new()),
             chrono_counter: 0,
+            layers: Arc::default(),
+            active_layer: LayerId::BASE,
         }
     }
 }

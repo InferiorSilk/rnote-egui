@@ -36,10 +36,68 @@ choice!(PenStyle {
 });
 
 choice!(BrushStyle {
-    Solid => "Solid", "pen-brush-style-solid-symbolic";
-    Marker => "Highlighter / Marker", "pen-brush-style-marker-symbolic";
-    Textured => "Textured", "pen-brush-style-textured-symbolic";
+    Solid => "Pen";
+    Fineliner => "Fineliner";
+    FountainPen => "Fountain Pen";
+    Calligraphy => "Calligraphy";
+    BrushPen => "Brush Pen";
+    Pencil => "Pencil";
+    SoftPencil => "Soft Pencil";
+    ColoredPencil => "Colored Pencil";
+    Charcoal => "Charcoal";
+    Chalk => "Chalk";
+    Crayon => "Crayon";
+    Marker => "Highlighter";
+    Felt => "Felt Pen";
+    Watercolor => "Watercolor";
+    Water => "Water";
+    Sponge => "Sponge";
+    DryBrush => "Dry Brush";
+    Airbrush => "Airbrush";
+    Spray => "Spray";
+    Textured => "Speckles";
+    Halftone => "Halftone";
+    Gouache => "Gouache";
+    Grain => "Grain Shader";
+    DryInk => "Dry Ink";
+    Pastel => "Pastel";
 });
+
+pub fn brush_groups() -> [(String, &'static [BrushStyle]); 3] {
+    use BrushStyle::*;
+    [
+        (
+            tr("Ink"),
+            &[
+                Solid,
+                Fineliner,
+                FountainPen,
+                Calligraphy,
+                BrushPen,
+                Felt,
+                DryInk,
+            ],
+        ),
+        (
+            tr("Dry Media"),
+            &[
+                Pencil,
+                SoftPencil,
+                ColoredPencil,
+                Charcoal,
+                Chalk,
+                Crayon,
+                Pastel,
+            ],
+        ),
+        (
+            tr("Paint & Effects"),
+            &[
+                Marker, Watercolor, DryBrush, Airbrush, Spray, Textured, Gouache, Halftone, Grain,
+            ],
+        ),
+    ]
+}
 
 choice!(PenPathBuilderType {
     Simple => "Simple";
@@ -191,7 +249,7 @@ choice!(Orientation {
 });
 
 choice!(Layout {
-    FixedSize => "Fixed Size";
+    FixedSize => "PDF Page Mode";
     ContinuousVertical => "Continuous Vertical";
     SemiInfinite => "Semi Infinite";
     Infinite => "Infinite";
@@ -204,6 +262,13 @@ choice!(PatternStyle {
     Dots => "Dots";
     IsometricGrid => "Isometric Grid";
     IsometricDots => "Isometric Dots";
+});
+
+choice!(Paper {
+    None => "No Paper";
+    ColdPress => "Cold Press";
+    HotPress => "Hot Press";
+    Recycled => "Recycled";
 });
 
 choice!(SplitOrder {
