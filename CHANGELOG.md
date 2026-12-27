@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.16.0 - 2026-12-27
+
+### Artist mode
+
+- Switch between notes and art with the palette button or `Ctrl+Shift+B`. Each mode has its own brushes, and favorites can be pinned to the toolbar.
+- New brushes: fineliner, fountain pen, brush pen, calligraphy, pencils, charcoal, chalk, crayon, pastel, felt, dry brush, dry ink, gouache, airbrush, spray, grain and halftone.
+- Watercolor is simulated: wet colors mix, pigment gathers at the edges and layers darken once dry. Add water, lift paint with the sponge, pause drying or show where the paper is wet. Choose how long it takes to dry.
+- Fill closed areas on a layer with any brush.
+- Pick a color from the canvas with the eyedropper or `Ctrl+Shift+C`.
+- Draw on layers that can be hidden, locked, reordered, duplicated and merged.
+- Cold press, hot press and recycled paper, also in exports.
+
+### Brushes
+
+- Painting over a textured stroke now fills the bare spots. **Fill Gaps** and **Press Harder to Fill** cover them in one pass.
+- Quick sizes, the size circle at the cursor and scribble to erase are remembered for each brush, or shared by all of them.
+- Scribble to erase recognizes more zigzags and works with every brush except the highlighter, water and sponge by default.
+
+### Notes
+
+- Formula recognition is built in and uses [InkTeX v4 by Wosca](https://github.com/Wosca/inktex/releases/tag/v0.7.0-inktex-v4). Download the model once in Settings, then it runs offline. The model is for non-commercial use only.
+- Snapped circles tolerate rougher drawing and curves are smoother.
+- Document presets, including one for PDFs.
+
+### Performance
+
+- Long strokes, large documents and PDFs draw and scroll faster.
+
+### Fixes
+
+- Diagram shapes and arrows that lie close together can be selected again.
+- Dashes look the same with light and firm pressure.
+- Brackets around LaTeX matrices grow with the matrix.
+
 ## 0.15.2 - 2026-12-17
 
 ### Live collaboration
