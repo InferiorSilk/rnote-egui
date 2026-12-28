@@ -21,7 +21,7 @@
 
 ## What this fork adds
 
-- **Artist mode**: textured brushes, simulated watercolor, bucket fill, eyedropper, layers and paper. Switch with `Ctrl+Shift+B`.
+- **Artist mode**: textured brushes, simulated watercolor, bucket fill, eyedropper, layers and paper. Switch with the palette button or `Ctrl+Shift+B`.
 - **Notes**: scribble to erase, hold to snap shapes, dashed and dotted strokes, typed LaTeX with a live preview.
 - **Formula recognition**: [InkTeX v4 by Wosca](https://github.com/Wosca/inktex/releases/tag/v0.7.0-inktex-v4) turns handwriting into LaTeX on your own computer. Click **Download Model** in Settings (206 MB, [non-commercial use only](THIRD_PARTY_NOTICES.md)).
 - **PDF editor**: annotate pages, then add, duplicate or remove them.
