@@ -45,6 +45,8 @@ pub struct CanvasMenuState {
     #[serde(skip)]
     pub pen_sounds: bool,
     pub touch_drawing: bool,
+    /// Blocks finger pinch zooming of the page. Also stops egui from zooming the whole GUI by
+    /// pinching outside the canvas.
     pub block_pinch_zoom: bool,
     #[serde(skip)]
     pub pdf_page_mode: bool,

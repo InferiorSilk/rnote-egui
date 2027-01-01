@@ -76,6 +76,12 @@ impl Document {
         }
     }
 
+    pub fn set_block_pinch_zoom(&mut self, enabled: bool) {
+        if let Content::Engine(surface) = &mut self.content {
+            surface.set_block_pinch_zoom(enabled);
+        }
+    }
+
     pub fn is_drawing(&self) -> bool {
         matches!(&self.content, Content::Engine(surface) if surface.is_drawing())
     }

@@ -54,6 +54,11 @@ impl Surface {
         self.router.touch_drawing = enabled;
     }
 
+    /// Whether fingers may no longer zoom by pinching (they still pan).
+    pub fn set_block_pinch_zoom(&mut self, enabled: bool) {
+        self.router.block_pinch_zoom = enabled;
+    }
+
     /// Whether a stroke is being drawn.
     pub fn is_drawing(&self) -> bool {
         self.router.is_drawing()
