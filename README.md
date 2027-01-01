@@ -17,6 +17,8 @@
 <sub>Illustrative examples. <a href="#handwriting-recognition">Handwriting recognition</a> is optional.</sub>
 </div>
 
+> This is an unofficial fork of an unofficial fork and maintained separately from the already separately maintained fork of the original Rnote project. It is not affiliated with or endorsed by the upstream authors. Visit [the original Rnote website](https://rnote.flxzt.net/) for the upstream project. Almost everything will be cuck-coded fixes of what I could not post as issues on the unofficial fork upstream (no shame, It's a great fork).
+
 > This is an unofficial fork maintained separately from the original Rnote project. It is not affiliated with or endorsed by the upstream authors. Visit [the original Rnote website](https://rnote.flxzt.net/) for the upstream project.
 
 ## What this fork adds
