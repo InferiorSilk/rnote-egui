@@ -1792,7 +1792,16 @@ impl eframe::App for RnoteApp {
             });
         self.io.respect_borders = self.settings.canvas_menu.respect_borders;
         self.io.workspace_dir = Some(self.workspaces.selected().dir.clone());
-        self.documents[self.active].set_touch_drawing(self.settings.canvas_menu.touch_drawing);
+        // Every document routes its own touches, so the toggles apply to all tabs, not only the
+        // active one (a background tab kept drawing with fingers when it became active again).
+        let (touch_drawing, block_pinch_zoom) = (
+            self.settings.canvas_menu.touch_drawing,
+            self.settings.canvas_menu.block_pinch_zoom,
+        );
+        for document in &mut self.documents {
+            document.set_touch_drawing(touch_drawing);
+            document.set_block_pinch_zoom(block_pinch_zoom);
+        }
 
         for action in actions {
             self.perform(&ctx, action);

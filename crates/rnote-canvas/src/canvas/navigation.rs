@@ -65,9 +65,12 @@ impl TouchGestures {
         self.frame_start.clone_from(&self.fingers);
     }
 
-    pub fn track(&mut self, sample: &StylusSample, inside: bool) {
+    /// Tracks every finger contact, not only those that started on the canvas: a pinch is two
+    /// fingers wherever they went down, and counting only canvas-started fingers would let egui's
+    /// own touch zoom sneak past the gesture handling.
+    pub fn track(&mut self, sample: &StylusSample) {
         match sample.phase {
-            Phase::Down if inside => {
+            Phase::Down => {
                 self.fingers.insert(sample.id, sample.pos);
             }
             Phase::Move => {
@@ -78,7 +81,7 @@ impl TouchGestures {
             Phase::Up | Phase::Cancel => {
                 self.fingers.remove(&sample.id);
             }
-            Phase::Down | Phase::Hover => {}
+            Phase::Hover => {}
         }
     }
 

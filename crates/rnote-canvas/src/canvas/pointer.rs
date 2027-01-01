@@ -29,10 +29,12 @@ pub enum CanvasInput {
 /// keeps drawing until it ends, even outside the canvas.
 ///
 /// Fingers pan and pinch-zoom. With `touch_drawing` a single finger draws instead,
-/// a second finger ends that stroke and starts a pinch.
+/// a second finger ends that stroke and starts a pinch. With `block_pinch_zoom` fingers still
+/// pan, but spreading them no longer zooms.
 #[derive(Debug, Default)]
 pub struct PenRouter {
     pub touch_drawing: bool,
+    pub block_pinch_zoom: bool,
     pub pen_recently_active: bool,
     /// Last sample of the drawing contact.
     contact: Option<StylusSample>,
@@ -66,17 +68,25 @@ impl PenRouter {
         };
         let mut inputs = Vec::new();
         self.touch.begin_frame();
+        // Fingers that went down this frame; a second finger must end a touch stroke even when it
+        // lands outside the canvas, where egui would otherwise zoom the whole UI instead.
+        let pressed_fingers: HashSet<u64> = samples
+            .iter()
+            .filter(|s| s.tool == Tool::Touch && s.phase == Phase::Down)
+            .map(|s| s.id)
+            .collect();
+        if !pressed_fingers.is_empty()
+            && let Some(drawing) = self.contact.take_if(|c| {
+                c.tool == Tool::Touch && !pressed_fingers.contains(&c.id)
+            })
+        {
+            tracing::debug!("touch stroke ended by a second finger");
+            inputs.push(to_input(&drawing, PenState::Up));
+        }
         for sample in samples {
             let inside = rect.contains(sample.pos) && unobstructed(sample.pos);
             if sample.tool == Tool::Touch {
-                self.touch.track(sample, inside);
-                if let Some(drawing) = self
-                    .contact
-                    .take_if(|c| c.tool == Tool::Touch && self.touch.fingers() > 1)
-                {
-                    tracing::debug!("touch stroke ended by a second finger");
-                    inputs.push(to_input(&drawing, PenState::Up));
-                }
+                self.touch.track(sample);
             }
             if self.route_hover_pan(sample, rect, inside, &mut inputs) {
                 continue;
@@ -95,10 +105,15 @@ impl PenRouter {
         // Resting the palm while writing must not move the canvas.
         let writing = self.contact.is_some_and(|c| c.tool != Tool::Touch);
         let min_fingers = if self.touch_drawing { 2 } else { 1 };
-        if let Some(navigation) = self.touch.navigation(rect.min, min_fingers)
+        if let Some(mut navigation) = self.touch.navigation(rect.min, min_fingers)
             && !writing
         {
-            inputs.push(CanvasInput::Navigate(navigation));
+            if self.block_pinch_zoom {
+                navigation.zoom_factor = 1.0;
+            }
+            if navigation.pan != egui::Vec2::ZERO || navigation.zoom_factor != 1.0 {
+                inputs.push(CanvasInput::Navigate(navigation));
+            }
         }
         inputs
     }
@@ -171,7 +186,11 @@ impl PenRouter {
         let held = match sample.tool {
             Tool::Mouse => sample.buttons.primary && sample.phase != Phase::Cancel,
             Tool::Pen | Tool::Eraser => matches!(sample.phase, Phase::Down | Phase::Move),
-            Tool::Touch => self.touch_drawing && matches!(sample.phase, Phase::Down | Phase::Move),
+            // Only a single finger draws; while pinching the touch state already ends the stroke.
+            Tool::Touch => {
+                self.touch_drawing && self.touch.fingers() == 1
+                    && matches!(sample.phase, Phase::Down | Phase::Move)
+            }
         };
         if let Some(contact) = self.contact.as_mut().filter(|c| c.id == sample.id) {
             if held {
@@ -467,6 +486,62 @@ mod tests {
         };
         assert_eq!((up.state, up.pos), (PenState::Up, egui::pos2(35.0, 30.0)));
         assert_eq!(states(&inputs).len(), 1);
+    }
+
+    #[test]
+    fn second_finger_outside_the_canvas_ends_the_touch_stroke() {
+        let mut router = PenRouter {
+            touch_drawing: true,
+            ..PenRouter::default()
+        };
+        route(&mut router, &[finger(1, Phase::Down, 40.0, 50.0)]);
+        // The pinch starts on a panel next to the canvas; no further drawing samples may follow.
+        let inputs = route(
+            &mut router,
+            &[
+                finger(2, Phase::Down, 500.0, 50.0),
+                finger(1, Phase::Move, 45.0, 50.0),
+                finger(2, Phase::Move, 510.0, 50.0),
+            ],
+        );
+        assert_eq!(states(&inputs), [PenState::Up]);
+    }
+
+    #[test]
+    fn block_pinch_zoom_pans_but_does_not_zoom() {
+        let mut router = PenRouter {
+            block_pinch_zoom: true,
+            ..PenRouter::default()
+        };
+        route(
+            &mut router,
+            &[
+                finger(1, Phase::Down, 40.0, 50.0),
+                finger(2, Phase::Down, 60.0, 50.0),
+            ],
+        );
+        // Spreading without moving the center would zoom by 2x.
+        let inputs = route(
+            &mut router,
+            &[
+                finger(1, Phase::Move, 30.0, 50.0),
+                finger(2, Phase::Move, 70.0, 50.0),
+            ],
+        );
+        assert!(navigations(&inputs).is_empty());
+        // Panning together still moves the page.
+        let inputs = route(
+            &mut router,
+            &[
+                finger(1, Phase::Move, 40.0, 50.0),
+                finger(2, Phase::Move, 80.0, 50.0),
+            ],
+        );
+        let [navigation] = navigations(&inputs)[..] else {
+            panic!("expected one navigation");
+        };
+        assert_eq!(navigation.zoom_factor, 1.0);
+        assert_eq!(navigation.pan, egui::vec2(10.0, 0.0));
     }
 
     #[test]
