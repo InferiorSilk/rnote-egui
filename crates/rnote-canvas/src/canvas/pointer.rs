@@ -76,9 +76,9 @@ impl PenRouter {
             .map(|s| s.id)
             .collect();
         if !pressed_fingers.is_empty()
-            && let Some(drawing) = self.contact.take_if(|c| {
-                c.tool == Tool::Touch && !pressed_fingers.contains(&c.id)
-            })
+            && let Some(drawing) = self
+                .contact
+                .take_if(|c| c.tool == Tool::Touch && !pressed_fingers.contains(&c.id))
         {
             tracing::debug!("touch stroke ended by a second finger");
             inputs.push(to_input(&drawing, PenState::Up));
@@ -188,7 +188,8 @@ impl PenRouter {
             Tool::Pen | Tool::Eraser => matches!(sample.phase, Phase::Down | Phase::Move),
             // Only a single finger draws; while pinching the touch state already ends the stroke.
             Tool::Touch => {
-                self.touch_drawing && self.touch.fingers() == 1
+                self.touch_drawing
+                    && self.touch.fingers() == 1
                     && matches!(sample.phase, Phase::Down | Phase::Move)
             }
         };

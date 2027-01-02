@@ -46,8 +46,7 @@ impl EguiSource {
                 } => {
                     after_touch = true;
                     if !ignored_touch_ids.contains(&id.0) {
-                        let (tool, phase) =
-                            self.classify_touch(id.0, *phase, *force, native_pen);
+                        let (tool, phase) = self.classify_touch(id.0, *phase, *force, native_pen);
                         out.push(StylusSample {
                             id: id.0,
                             pos: *pos,
@@ -193,13 +192,7 @@ mod tests {
 
     fn run_with_native_pen(source: &mut EguiSource, events: &[Event]) -> Vec<StylusSample> {
         let mut out = Vec::new();
-        source.process(
-            events,
-            Instant::now(),
-            &HashSet::new(),
-            true,
-            &mut out,
-        );
+        source.process(events, Instant::now(), &HashSet::new(), true, &mut out);
         out
     }
 
