@@ -22,11 +22,16 @@ pub(super) struct EguiSource {
 }
 
 impl EguiSource {
+    /// `native_pen` means a native source delivers the real pen input (Windows Ink, Wayland
+    /// tablet protocol), so every touch event reaching egui is a finger — even one reporting
+    /// pressure, which Windows digitizers send for fingers too. Without a native source, winit
+    /// reports a pen as touch and [`Self::classify_touch`] applies its heuristics instead.
     pub(super) fn process(
         &mut self,
         events: &[Event],
         timestamp: Instant,
         ignored_touch_ids: &HashSet<u64>,
+        native_pen: bool,
         out: &mut Vec<StylusSample>,
     ) {
         let mut after_touch = false;
@@ -41,7 +46,8 @@ impl EguiSource {
                 } => {
                     after_touch = true;
                     if !ignored_touch_ids.contains(&id.0) {
-                        let (tool, phase) = self.classify_touch(id.0, *phase, *force);
+                        let (tool, phase) =
+                            self.classify_touch(id.0, *phase, *force, native_pen);
                         out.push(StylusSample {
                             id: id.0,
                             pos: *pos,
@@ -97,20 +103,29 @@ impl EguiSource {
         }
     }
 
-    /// winit reports a pen without a native source as touch. Unlike a finger it moves without
+    /// Without a native pen source, winit reports a pen as touch. Unlike a finger it moves without
     /// a start while hovering and reports pressure, so those ids are treated as pen
-    /// (without tilt, eraser or barrel button).
-    fn classify_touch(&mut self, id: u64, phase: TouchPhase, force: Option<f32>) -> (Tool, Phase) {
+    /// (without tilt, eraser or barrel button). With a native source active the real pen never
+    /// reaches egui, so no touch is ever a pen — fingers may report pressure on Windows.
+    fn classify_touch(
+        &mut self,
+        id: u64,
+        phase: TouchPhase,
+        force: Option<f32>,
+        native_pen: bool,
+    ) -> (Tool, Phase) {
         let phase = match phase {
             TouchPhase::Start => {
                 self.contacts.insert(id);
-                if force.is_some() {
+                if !native_pen && force.is_some() {
                     self.pens.insert(id);
                 }
                 Phase::Down
             }
             TouchPhase::Move if !self.contacts.contains(&id) => {
-                self.pens.insert(id);
+                if !native_pen {
+                    self.pens.insert(id);
+                }
                 Phase::Hover
             }
             TouchPhase::Move => Phase::Move,
@@ -172,7 +187,19 @@ mod tests {
     fn run(source: &mut EguiSource, events: &[Event], ignored: &[u64]) -> Vec<StylusSample> {
         let mut out = Vec::new();
         let ignored = ignored.iter().copied().collect();
-        source.process(events, Instant::now(), &ignored, &mut out);
+        source.process(events, Instant::now(), &ignored, false, &mut out);
+        out
+    }
+
+    fn run_with_native_pen(source: &mut EguiSource, events: &[Event]) -> Vec<StylusSample> {
+        let mut out = Vec::new();
+        source.process(
+            events,
+            Instant::now(),
+            &HashSet::new(),
+            true,
+            &mut out,
+        );
         out
     }
 
@@ -282,6 +309,36 @@ mod tests {
             ]
         );
         assert_eq!(samples[2].pressure, 0.3);
+    }
+
+    /// With a native pen source, real pens never reach egui, so pressure-reporting touches are
+    /// fingers (Windows digitizers report finger pressure via WM_POINTER). This is what makes
+    /// the finger-drawing toggle work on touch screens.
+    #[test]
+    fn with_native_pen_pressure_touches_are_fingers() {
+        let mut source = EguiSource::default();
+        let samples = run_with_native_pen(
+            &mut source,
+            &[
+                touch(5, TouchPhase::Start, Some(0.7)),
+                touch(6, TouchPhase::Start, None),
+                touch(5, TouchPhase::Move, Some(0.7)),
+                touch(6, TouchPhase::End, None),
+                touch(7, TouchPhase::Move, None),
+            ],
+        );
+        let tools: Vec<_> = samples.iter().map(|s| (s.tool, s.phase)).collect();
+        assert_eq!(
+            tools,
+            [
+                (Tool::Touch, Phase::Down),
+                (Tool::Touch, Phase::Down),
+                (Tool::Touch, Phase::Move),
+                (Tool::Touch, Phase::Up),
+                (Tool::Touch, Phase::Hover),
+            ]
+        );
+        assert_eq!(samples[0].pressure, 0.7);
     }
 
     #[test]

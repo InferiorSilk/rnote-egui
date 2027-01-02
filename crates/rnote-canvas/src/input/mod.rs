@@ -166,7 +166,15 @@ impl StylusInput {
                     sample.buttons.middle = true;
                 }
             }
-            self.native_pen_ids.extend(samples.iter().map(|s| s.id));
+            for sample in &samples {
+                // Ended contacts leave the set so it only holds live pen ids and cannot shadow
+                // later finger touches reusing the same pointer id.
+                if matches!(sample.phase, Phase::Up | Phase::Cancel) {
+                    self.native_pen_ids.remove(&sample.id);
+                } else {
+                    self.native_pen_ids.insert(sample.id);
+                }
+            }
             self.last_native_pen = Some(now);
         }
         let native_count = samples.len();
@@ -181,9 +189,15 @@ impl StylusInput {
             );
             self.stats = (Instant::now(), 0, 0);
         }
+        let native_pen = self.has_native_pen();
         ctx.input(|i| {
-            self.egui
-                .process(&i.events, now, &self.native_pen_ids, &mut samples)
+            self.egui.process(
+                &i.events,
+                now,
+                &self.native_pen_ids,
+                native_pen,
+                &mut samples,
+            )
         });
         if self
             .last_native_pen
