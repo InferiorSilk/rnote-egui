@@ -69,7 +69,7 @@ impl PenRouter {
         let mut inputs = Vec::new();
         self.touch.begin_frame();
         // Fingers that went down this frame; a second finger must end a touch stroke even when it
-        // lands outside the canvas, where egui would otherwise zoom the whole UI instead.
+        // lands outside the canvas.
         let pressed_fingers: HashSet<u64> = samples
             .iter()
             .filter(|s| s.tool == Tool::Touch && s.phase == Phase::Down)
@@ -86,7 +86,7 @@ impl PenRouter {
         for sample in samples {
             let inside = rect.contains(sample.pos) && unobstructed(sample.pos);
             if sample.tool == Tool::Touch {
-                self.touch.track(sample);
+                self.touch.track(sample, inside);
             }
             if self.route_hover_pan(sample, rect, inside, &mut inputs) {
                 continue;
@@ -431,6 +431,23 @@ mod tests {
                 zoom_factor: 1.0,
                 zoom_anchor: egui::pos2(50.0, 25.0),
             }]
+        );
+    }
+
+    #[test]
+    fn fingers_that_started_on_a_panel_do_not_move_the_page() {
+        let mut router = PenRouter::default();
+        // The finger rests on a panel next to the canvas; dragging there must not pan the page
+        // behind it.
+        assert!(
+            route(
+                &mut router,
+                &[
+                    finger(1, Phase::Down, 500.0, 50.0),
+                    finger(1, Phase::Move, 490.0, 60.0),
+                ]
+            )
+            .is_empty()
         );
     }
 

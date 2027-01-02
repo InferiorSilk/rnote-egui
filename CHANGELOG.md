@@ -5,7 +5,7 @@
 ### Fixes
 
 - Windows: with a pen connected, fingers on the screen are no longer mistaken for pens when the digitizer also reports finger pressure. Touch drawing works again next to pen input.
-- "Block pinch zoom" really blocks now: spreading two fingers no longer zooms the page while the setting is on, and pinching outside the canvas no longer lets the whole interface zoom. Fingers still pan.
+- "Block pinch zoom" really blocks now: spreading two fingers no longer zooms the page while the setting is on. Fingers still pan.
 - The touch drawing and block pinch zoom settings apply to every open tab, not just the active one. A second finger also ends a touch stroke even when it lands outside the canvas.
 
 ## 0.16.1 - 2026-12-29

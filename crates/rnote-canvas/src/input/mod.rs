@@ -159,6 +159,7 @@ impl StylusInput {
             tablet.drain(ctx, &mut samples);
         }
         let now = Instant::now();
+        let mut ended_pen_ids = Vec::new();
         let middle_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
         if !samples.is_empty() {
             if middle_down {
@@ -167,10 +168,8 @@ impl StylusInput {
                 }
             }
             for sample in &samples {
-                // Ended contacts leave the set so it only holds live pen ids and cannot shadow
-                // later finger touches reusing the same pointer id.
                 if matches!(sample.phase, Phase::Up | Phase::Cancel) {
-                    self.native_pen_ids.remove(&sample.id);
+                    ended_pen_ids.push(sample.id);
                 } else {
                     self.native_pen_ids.insert(sample.id);
                 }
@@ -199,6 +198,13 @@ impl StylusInput {
                 &mut samples,
             )
         });
+        // Ended ids leave the set only after egui saw this frame's events: a quick tap whose Up
+        // arrives with its Down still needs to shadow winit's emulated touch duplicate, or the
+        // tap also counts as a finger. They must not linger afterwards either, so a later finger
+        // touch reusing the pointer id is not ignored.
+        for id in ended_pen_ids {
+            self.native_pen_ids.remove(&id);
+        }
         if self
             .last_native_pen
             .is_some_and(|t| now.saturating_duration_since(t) < NATIVE_PEN_MOUSE_COOLDOWN)
